@@ -6,6 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import cv2
 import numpy as np
 
 if sys.platform == "win32":
@@ -58,6 +59,7 @@ class GatekeeperAccessFlowTests(unittest.TestCase):
             _camera=SimpleNamespace(snapshot=lambda: packet), _preview_sequence=None,
             _preview_image=None, models_loaded=False, video_label=Mock(),
             after=Mock(), _display_loop=Mock(), _remember_camera=Mock(),
+            _update_camera_availability=Mock(),
         )
         with patch.object(kiosk.ctk, "CTkImage") as images, patch.object(
             kiosk.Image, "fromarray", wraps=kiosk.Image.fromarray,
@@ -90,8 +92,7 @@ class GatekeeperAccessFlowTests(unittest.TestCase):
             _scan_is_current=Mock(return_value=False), _identify_face=Mock(),
             anti_spoof=Mock(), _post_ui=Mock(),
         )
-        frame = np.zeros((80, 80, 3), dtype=np.uint8)
-        kiosk.GatekeeperDemo._run_liveness(instance, 1)
+        kiosk.GatekeeperDemo._run_liveness(instance, kiosk.ScanAttempt(1, 0))
         instance.anti_spoof.predict.assert_not_called()
         instance._identify_face.assert_not_called()
 
@@ -112,7 +113,56 @@ class GatekeeperAccessFlowTests(unittest.TestCase):
         kiosk.GatekeeperDemo._accept_faces(instance, packet, [(0, 0, 10, 10)])
         self.assertEqual(instance._last_faces, [])
 
-    def test_local_motion_failure_is_sent_for_audit_and_never_grants_access(self):
+    def test_old_timer_and_ui_result_cannot_touch_new_scan(self):
+        old = kiosk.ScanAttempt(1, 0)
+        callback = Mock()
+        instance = SimpleNamespace(
+            _active_scan=old, _stop_event=threading.Event(), _camera=SimpleNamespace(generation=0),
+            after=Mock(), _ui_events=queue.Queue(), _drain_ui_events=Mock(),
+        )
+        instance._scan_is_current = lambda attempt: kiosk.GatekeeperDemo._scan_is_current(instance, attempt)
+        kiosk.GatekeeperDemo._after_scan(instance, 3000, callback)
+        timer = instance.after.call_args.args[1]
+        kiosk.GatekeeperDemo._post_ui(instance, callback, attempt=old)
+        instance._camera.generation = 1
+        instance._active_scan = kiosk.ScanAttempt(2, 1)
+        timer()
+        kiosk.GatekeeperDemo._drain_ui_events(instance)
+        callback.assert_not_called()
+
+    def test_detector_recovers_on_next_fresh_frame_after_error(self):
+        stop = threading.Event()
+        packets = queue.Queue()
+        packet = SimpleNamespace(generation=1, captured_at=time.monotonic(), frame=object())
+        packets.put(packet)
+        packets.put(packet)
+        good_detector = Mock()
+        broken_detector = Mock()
+        broken_detector.detect.side_effect = cv2.error("synthetic capture error")
+        instance = SimpleNamespace(
+            _stop_event=stop, _detect_queue=packets, _camera=SimpleNamespace(generation=1),
+            _detector_lock=threading.Lock(), detector=broken_detector, _post_ui=Mock(),
+            _show_detector_unavailable=Mock(), _accept_faces=Mock(),
+        )
+        instance._detect_faces = lambda frame: kiosk.GatekeeperDemo._detect_faces(instance, frame)
+
+        def post(callback, *_args, **_kwargs):
+            if callback is instance._accept_faces:
+                stop.set()
+
+        instance._post_ui.side_effect = post
+        with (
+            patch.object(stop, "wait", return_value=False),
+            patch.object(kiosk, "FaceDetector", return_value=good_detector) as factory,
+        ):
+            kiosk.GatekeeperDemo._detect_loop(instance)
+        factory.assert_called_once()
+        self.assertIs(instance._post_ui.call_args_list[0].args[0], instance._show_detector_unavailable)
+        instance._post_ui.assert_called_with(
+            instance._accept_faces, packet, good_detector.detect.return_value, generation=1,
+        )
+
+    def test_local_motion_failure_posts_result_before_scheduling_audit(self):
         from liveness_policy import evaluate_liveness
         decision = evaluate_liveness([.98] * 5, [0] * 4, threshold=.72,
                                      required_samples=5, required_passes=4, min_motion_score=2)
@@ -120,18 +170,21 @@ class GatekeeperAccessFlowTests(unittest.TestCase):
             _stop_event=threading.Event(), _camera=Mock(), _detect_faces=Mock(),
             _scan_is_current=Mock(return_value=True), _post_ui=Mock(),
             model_path="synthetic-model", anti_spoof=Mock(),
-            _identify_face=Mock(return_value=(False, "no motion")),
+            _identify_face=Mock(), _denial_auditor=Mock(), registration={"lab_code": "LAB01"},
             _show_identity_result=Mock(), _reset_state=Mock(),
         )
+        attempt = kiosk.ScanAttempt(1, 0)
+        instance._denial_auditor.submit.side_effect = lambda *_: self.assertTrue(instance._post_ui.called)
         with patch.object(kiosk, "collect_liveness", return_value=SimpleNamespace(
             decision=decision, identity_frame=None,
         )):
-            kiosk.GatekeeperDemo._run_liveness(instance, 0)
-        args, kwargs = instance._identify_face.call_args
-        self.assertIsNone(args[0])
-        self.assertIs(kwargs["liveness_passed"], False)
-        self.assertEqual(kwargs["liveness_reason"], "no_motion")
+            kiosk.GatekeeperDemo._run_liveness(instance, attempt)
         self.assertEqual(instance._post_ui.call_args.args[:2], (instance._show_identity_result, False))
+        self.assertEqual(instance._post_ui.call_args.args[3].code, "liveness_no_motion")
+        instance._identify_face.assert_not_called()
+        instance._denial_auditor.submit.assert_called_once_with(
+            1, instance.registration, decision.score, "no_motion",
+        )
 
     def test_mock_action_is_disabled_by_default(self):
         instance = SimpleNamespace(_set_status=Mock(), after=Mock())
@@ -143,7 +196,7 @@ class GatekeeperAccessFlowTests(unittest.TestCase):
     def test_enabled_ui_mock_does_not_display_an_access_grant(self):
         instance = SimpleNamespace(
             score_bar=Mock(), score_pct_label=Mock(), score_badge=Mock(),
-            _set_status=Mock(), after=Mock(), _reset_state=Mock(),
+            _set_status=Mock(), _after_scan=Mock(), _reset_state=Mock(),
         )
         with patch.object(kiosk.threading, "Thread"):
             kiosk.GatekeeperDemo._show_result(instance, True, 0.95)

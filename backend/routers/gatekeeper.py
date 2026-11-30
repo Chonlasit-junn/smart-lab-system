@@ -25,6 +25,7 @@ router = APIRouter(tags=["Gatekeeper"])
 MAX_FACE_IMAGE_BYTES = 5 * 1024 * 1024
 FACE_SEARCH_BATCH_SIZE = 512
 DEFAULT_FACE_MATCH_MAX_COSINE_DISTANCE = 0.40
+FACE_MATCH_MIN_DISTANCE_GAP = 0.02
 DEFAULT_LIVENESS_THRESHOLD = 0.72
 GATEKEEPER_DEVICE_PREFIX = "gatekeeper-"
 GATEKEEPER_API_KEY = os.getenv("GATEKEEPER_API_KEY")
@@ -63,34 +64,39 @@ def _float_setting(name: str, fallback: float, *, maximum: float = 1.0) -> float
     return value if math.isfinite(value) and 0 <= value <= maximum else fallback
 
 
-def _find_closest_face_user(users, probe_embedding):
-    """Find the nearest registered face using one vectorized cosine pass."""
+def _find_face_candidates(users, probe_embedding):
+    """Find the nearest registered face and second distance across all batches."""
     probe = np.asarray(probe_embedding, dtype=np.float32)
     if probe.ndim != 1 or not np.isfinite(probe).all():
-        return None, None
+        return None, None, None
 
     probe_norm = float(np.linalg.norm(probe))
     if not np.isfinite(probe_norm) or probe_norm == 0:
-        return None, None
+        return None, None, None
 
     matching_users = []
     embeddings = []
     norms = []
     best_user = None
     best_distance = None
+    second_distance = None
 
     def compare_batch():
-        nonlocal best_user, best_distance
+        nonlocal best_user, best_distance, second_distance
         if not matching_users:
             return
 
         matrix = np.stack(embeddings)
         distances = 1.0 - (matrix @ probe) / (np.asarray(norms) * probe_norm)
-        best_index = int(np.argmin(distances))
-        batch_distance = float(distances[best_index])
-        if best_distance is None or batch_distance < best_distance:
-            best_user = matching_users[best_index]
-            best_distance = batch_distance
+        nearest = np.argpartition(distances, 1)[:2] if len(distances) > 1 else (0,)
+        for index in nearest:
+            distance = float(distances[index])
+            if best_distance is None or distance < best_distance:
+                second_distance = best_distance
+                best_user = matching_users[index]
+                best_distance = distance
+            elif second_distance is None or distance < second_distance:
+                second_distance = distance
 
         matching_users.clear()
         embeddings.clear()
@@ -121,7 +127,7 @@ def _find_closest_face_user(users, probe_embedding):
             compare_batch()
 
     compare_batch()
-    return best_user, best_distance
+    return best_user, best_distance, second_distance
 
 
 def resolve_gatekeeper_lab(
@@ -343,7 +349,7 @@ def identify_face(
         models.User.last_name,
         models.User.face_embedding,
     ).filter(models.User.face_embedding.is_not(None)).yield_per(FACE_SEARCH_BATCH_SIZE)
-    best_user, best_distance = _find_closest_face_user(users, probe_embedding)
+    best_user, best_distance, second_distance = _find_face_candidates(users, probe_embedding)
 
     match_threshold = _float_setting(
         "FACE_MATCH_MAX_COSINE_DISTANCE",
@@ -353,6 +359,16 @@ def identify_face(
     if best_user is None or best_distance is None or best_distance > match_threshold:
         _deny_scan(
             db, lab, device_id, code="face_not_recognized", message="Face identity could not be verified.",
+            face_distance=best_distance, **evidence,
+        )
+    if (
+        second_distance is not None
+        and second_distance <= match_threshold
+        and second_distance - best_distance < FACE_MATCH_MIN_DISTANCE_GAP
+    ):
+        _deny_scan(
+            db, lab, device_id, code="face_match_ambiguous",
+            message="Face identity is ambiguous. Please scan again.",
             face_distance=best_distance, **evidence,
         )
 

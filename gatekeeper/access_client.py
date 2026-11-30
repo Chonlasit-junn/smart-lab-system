@@ -1,13 +1,19 @@
 """Transport and fail-closed interpretation of a Gatekeeper access decision."""
 
+import logging
+import queue
+import threading
+import time
+
 import cv2
 import requests
-import threading
 
 from device_registration import GATEKEEPER_DEVICE_PREFIX, RegistrationError, normalize_api_url
 
 SCAN_CONNECT_TIMEOUT_SECONDS = 30
 SCAN_READ_TIMEOUT_SECONDS = 120
+DENIAL_AUDIT_TIMEOUT = (3, 5)
+LOGGER = logging.getLogger("smart_gatekeeper")
 
 
 DENIAL_MESSAGES = {
@@ -24,12 +30,14 @@ DENIAL_MESSAGES = {
     "liveness_failed": "ไม่ผ่านการตรวจว่าเป็นบุคคลจริง",
     "invalid_liveness_score": "ผลตรวจคนจริงไม่ถูกต้อง กรุณาลองใหม่",
     "face_not_recognized": "ไม่พบใบหน้าที่ตรงกับผู้ใช้ที่ลงทะเบียน",
+    "face_match_ambiguous": "ยังยืนยันใบหน้าไม่ได้ กรุณามองตรงและสแกนอีกครั้งในที่มีแสงเพียงพอ",
     "face_not_detected": "ตรวจไม่พบใบหน้า กรุณาหันหน้าเข้ากล้องแล้วลองใหม่",
     "face_too_small": "ใบหน้าเล็กเกินไป กรุณาขยับเข้าใกล้กล้องแล้วลองใหม่",
     "exactly_one_face_required": "กรุณาสแกนใบหน้าทีละคน",
     "invalid_face_image": "ภาพใบหน้าไม่ถูกต้อง กรุณาลองใหม่",
     "face_image_too_large": "ภาพใบหน้ามีขนาดใหญ่เกินกำหนด",
     "face_service_unavailable": "ระบบจับคู่ใบหน้าไม่พร้อมใช้งาน กรุณาลองใหม่",
+    "face_detector_unavailable": "ตัวตรวจใบหน้าของกล้องขัดข้องชั่วคราว กรุณาลองใหม่",
     "scan_history_unavailable": "บันทึกประวัติการสแกนไม่ได้ กรุณาติดต่อผู้ดูแล",
     "legacy_scan_disabled": "กรุณาอัปเดตโปรแกรม Gatekeeper",
 }
@@ -37,21 +45,32 @@ DENIAL_MESSAGES = {
 
 class ScanDetail(str):
     """Keep the existing text interface while carrying a safe UI category."""
-    def __new__(cls, text, code):
+    def __new__(cls, text, code, scan_id=None):
         result = super().__new__(cls, text)
         result.code = code
+        result.scan_id = scan_id if type(scan_id) is int and scan_id > 0 else None
         return result
+
+
+def local_denial_detail(reason):
+    code = {
+        "no_motion": "liveness_no_motion",
+        "insufficient_samples": "liveness_insufficient_samples",
+        "face_changed": "liveness_face_changed",
+        "multiple_faces": "exactly_one_face_required",
+    }.get(reason, "liveness_failed")
+    return ScanDetail(DENIAL_MESSAGES[code], code)
 
 
 def denial_title(detail):
     code = getattr(detail, "code", "")
     if code in {
         "face_service_busy", "face_service_unavailable", "scan_history_unavailable",
-        "connection_failed", "backend_timeout",
+        "connection_failed", "backend_timeout", "face_detector_unavailable",
     }:
         return "SYSTEM UNAVAILABLE"
     if code in {"liveness_no_motion", "liveness_insufficient_samples", "liveness_face_changed",
-                "face_not_detected", "face_too_small", "face_not_recognized"}:
+                "face_not_detected", "face_too_small", "face_not_recognized", "face_match_ambiguous"}:
         return "PLEASE TRY AGAIN"
     return "ACCESS DENIED ✗"
 
@@ -69,10 +88,12 @@ class ScanClient:
         self._lock = threading.Lock()
         self._closed = False
 
-    def verify(self, *args, stop_event=None, **kwargs):
+    def verify(self, *args, stop_event=None, is_current=None, **kwargs):
         with self._lock:
             if self._closed or (stop_event is not None and stop_event.is_set()):
                 return False, "โปรแกรมกำลังปิดการทำงาน"
+            if is_current is not None and not is_current():
+                return False, ScanDetail("ยกเลิกรอบสแกนแล้ว", "scan_cancelled")
             return verify_scan(*args, client=self.session, **kwargs)
 
     def close(self):
@@ -80,6 +101,52 @@ class ScanClient:
             if not self._closed:
                 self._closed = True
                 self.session.close()
+
+
+class DenialAuditor:
+    """Send local denials from a bounded queue using a separate connection."""
+
+    def __init__(self, stop_event, api_url, lab_code):
+        self._stop_event = stop_event
+        self._api_url = api_url
+        self._lab_code = lab_code
+        self._pending = queue.Queue(maxsize=8)
+
+    def submit(self, attempt_number, registration, score, reason):
+        if self._stop_event.is_set():
+            return
+        try:
+            self._pending.put_nowait((attempt_number, dict(registration or {}), score, reason))
+        except queue.Full:
+            LOGGER.warning("scan=%d stage=denial_audit outcome=queue_full", attempt_number)
+
+    def run(self):
+        client = ScanClient()
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    number, registration, score, reason = self._pending.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                started = time.monotonic()
+                try:
+                    _, detail = client.verify(
+                        registration.get("api_url") or self._api_url, registration, None, score,
+                        stop_event=self._stop_event, liveness_passed=False,
+                        liveness_reason=reason, lab_code=self._lab_code,
+                    )
+                    saved = isinstance(detail, ScanDetail) and detail.scan_id is not None
+                    LOGGER.log(
+                        logging.INFO if saved else logging.WARNING,
+                        "scan=%d stage=denial_audit outcome=%s elapsed_ms=%.0f",
+                        number, "saved" if saved else "unconfirmed", (time.monotonic() - started) * 1000,
+                    )
+                except Exception as error:
+                    LOGGER.warning("scan=%d stage=denial_audit error=%s", number, type(error).__name__)
+        finally:
+            if not self._pending.empty():
+                LOGGER.warning("stage=denial_audit outcome=shutdown_pending count=%d", self._pending.qsize())
+            client.close()
 
 
 def verify_scan(
@@ -109,7 +176,8 @@ def verify_scan(
         data["liveness_reason"] = liveness_reason
     request = {
         "data": data,
-        "timeout": (SCAN_CONNECT_TIMEOUT_SECONDS, SCAN_READ_TIMEOUT_SECONDS),
+        "timeout": (SCAN_CONNECT_TIMEOUT_SECONDS, SCAN_READ_TIMEOUT_SECONDS)
+        if liveness_passed else DENIAL_AUDIT_TIMEOUT,
     }
     if liveness_passed:
         if frame is None:
@@ -156,13 +224,13 @@ def verify_scan(
 
     detail = payload.get("detail")
     if isinstance(detail, dict):
-        code = detail.get("code")
+        code = detail.get("code") if isinstance(detail.get("code"), str) else None
         message = DENIAL_MESSAGES.get(code, "ระบบไม่อนุญาตให้เข้าห้อง กรุณาติดต่อผู้ดูแล")
         matched_user_name = detail.get("matched_user_name")
         if isinstance(matched_user_name, str) and matched_user_name.strip():
             safe_name = " ".join(matched_user_name.split())[:80]
             message = f"{message} · ตรวจพบเป็นบัญชี: {safe_name}"
-        return False, ScanDetail(message, code)
+        return False, ScanDetail(message, code, scan_id=detail.get("scan_id"))
     if isinstance(detail, str) and detail.strip():
         return False, detail[:250]
     return False, "ระบบไม่อนุญาตให้เข้าห้อง กรุณาติดต่อผู้ดูแล"

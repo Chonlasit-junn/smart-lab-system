@@ -145,6 +145,28 @@ class GatekeeperAccessTests(unittest.TestCase):
         self.assertEqual(self.db.query(models.LabAccessLog).count(), 0)
         self.assertEqual(self.db.query(models.PointLog).count(), 0)
 
+    def test_ambiguous_identity_is_audited_without_attributing_it_to_either_user(self):
+        self.db.add(models.User(
+            first_name="Other", last_name="Student", email="other@example.invalid",
+            password="unused", face_embedding=[0.999, 0.0447, 0.0],
+        ))
+        self.db.commit()
+        response = self.identify()
+        row = self.assert_denied(response, "face_match_ambiguous")
+        self.assertIsNone(row.user_id)
+        self.assertIsNone(row.booking_id)
+        self.assertNotIn("matched_user_name", response.json()["detail"])
+
+    def test_two_qualifying_faces_with_clear_separation_keep_existing_booking_grant(self):
+        self.db.add(models.User(
+            first_name="Other", last_name="Student", email="other@example.invalid",
+            password="unused", face_embedding=[0.8, 0.6, 0.0],
+        ))
+        self.db.commit()
+        response = self.identify()
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["user_id"], self.user.id)
+
     def test_attended_booking_allows_reentry_without_creating_an_agent_session(self):
         self.booking.status = "attended"
         self.db.commit()

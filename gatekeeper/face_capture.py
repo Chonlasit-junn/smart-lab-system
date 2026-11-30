@@ -45,6 +45,36 @@ def crop_face(frame, face, scale=2.7):
     return frame[int(top):int(top + crop_h) + 1, int(left):int(left + crop_w) + 1]
 
 
+def face_guide(frame_shape):
+    height, width = frame_shape[:2]
+    center = (width // 2, height // 2)
+    axes = (max(1, round(width * 110 / 640)), max(1, round(height * 145 / 480)))
+    return center, axes
+
+
+def face_position_issue(frame_shape, face):
+    height, width = frame_shape[:2]
+    x, y, fw, fh = face
+    short_side = min(height, width)
+    if min(fw, fh) < max(40, round(short_side * 0.125)):
+        return "too_far"
+    (cx, cy), (rx, ry) = face_guide(frame_shape)
+    dx, dy = (x + fw / 2 - cx) / rx, (y + fh / 2 - cy) / ry
+    margin = max(1, round(short_side * 0.02))
+    if dx * dx + dy * dy > 1 or min(x, y, width - x - fw, height - y - fh) < margin:
+        return "off_center"
+    return None
+
+
+def identity_frame_quality(frame, face):
+    """Rank passing frames by face detail, discounting very dark or clipped pixels."""
+    x, y, width, height = face
+    gray = cv2.cvtColor(frame[y:y + height, x:x + width], cv2.COLOR_BGR2GRAY)
+    gray = cv2.resize(gray, (80, 80), interpolation=cv2.INTER_AREA)
+    exposed_fraction = ((gray >= 24) & (gray <= 231)).mean()
+    return float(cv2.Laplacian(gray, cv2.CV_32F).var() * exposed_fraction)
+
+
 def same_face_track(first, current):
     x, y, w, h = first
     a, b, c, d = current

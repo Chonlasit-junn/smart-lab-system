@@ -128,8 +128,11 @@ class OnnxGatekeeperFlowTests(unittest.TestCase):
         import smart_gatekeeper as kiosk
 
         predictor, path = load_liveness(BASE_DIR, "onnx")
-        frame = next((image for _, image in samples() if predictor.predict(image)[0, 1] >= 0.72), None)
-        self.assertIsNotNone(frame, "Parity fixtures must include a passing real-class sample")
+        crop = next((image for _, image in samples() if predictor.predict(image)[0, 1] >= 0.72), None)
+        self.assertIsNotNone(crop, "Parity fixtures must include a passing real-class sample")
+        # The model fixture is an 80x80 crop. Give the scan a larger camera
+        # frame with a centered face box while scoring the known model input.
+        frame = np.pad(crop, ((40, 40), (40, 40), (0, 0)), mode="edge")
         for allowed, detail in ((True, "Test User"), (False, "booking_required"),
                                 (False, "guest_approval_required"), (False, "user_banned")):
             with self.subTest(detail=detail):
@@ -140,13 +143,17 @@ class OnnxGatekeeperFlowTests(unittest.TestCase):
                     )),
                     model_path=path, anti_spoof=predictor, _scan_is_current=Mock(return_value=True),
                     _stop_event=SimpleNamespace(wait=Mock(return_value=False)),
-                    _detect_faces=Mock(return_value=[(0, 0, 80, 80)]),
+                    _detect_faces=Mock(return_value=[(40, 40, 80, 80)]),
                     _identify_face=Mock(return_value=(allowed, detail)), _post_ui=Mock(),
                     _show_identity_result=Mock(), _set_status=Mock(), _reset_state=Mock(),
                 )
-                with patch("liveness_capture.face_motion_score", return_value=3.0):
-                    kiosk.GatekeeperDemo._run_liveness(instance, 0)
+                with (
+                    patch("liveness_capture.face_motion_score", return_value=3.0),
+                    patch("liveness_capture.crop_face", return_value=crop),
+                ):
+                    kiosk.GatekeeperDemo._run_liveness(instance, kiosk.ScanAttempt(1, 0))
                 instance._identify_face.assert_called_once()
+                self.assertIs(instance._identify_face.call_args.args[0], frame)
                 result = instance._post_ui.call_args.args
                 self.assertIs(result[1], allowed)
                 self.assertEqual(result[3], detail)

@@ -3,17 +3,22 @@ import sys
 import time
 import threading
 import queue
+from dataclasses import dataclass
+from logging import Formatter, INFO
+from logging.handlers import RotatingFileHandler
 import winsound
 import cv2
 import customtkinter as ctk
 from PIL import Image
-from access_client import ScanClient, denial_title
+from access_client import (
+    DENIAL_MESSAGES, LOGGER, DenialAuditor, ScanClient, ScanDetail, denial_title, local_denial_detail,
+)
 from camera_stream import CameraStream
 from camera_preferences import load_camera_index, save_camera_index
-from face_capture import FaceDetector
-from liveness_capture import collect_liveness
+from face_capture import FaceDetector, face_guide, face_position_issue
+from liveness_capture import CAPTURE_TIMEOUT_SECONDS, collect_liveness
 from liveness_runtime import load_liveness
-from device_registration import DEFAULT_API_URL, load_device_registration
+from device_registration import DEFAULT_API_URL, load_device_registration, registration_path
 from registration_dialog import GatekeeperRegistrationDialog
 
 # Keep CPU inference predictable on the 8 GB scanning machine.
@@ -39,7 +44,7 @@ CONFIG = {
     "LIVENESS_REQUIRED_PASSES": 4,
     "LIVENESS_SAMPLE_INTERVAL_SEC": 0.12,
     "LIVENESS_MIN_MOTION_SCORE": 2.0,  # percent of face size
-    "LIVENESS_CAPTURE_TIMEOUT_SEC": 3.0,
+    "LIVENESS_CAPTURE_TIMEOUT_SEC": CAPTURE_TIMEOUT_SECONDS,
     "LIVENESS_CROP_SCALE": 2.7,
     "CAMERA_INDEX":       0,
     "DISPLAY_SIZE":       (600, 450),
@@ -67,8 +72,36 @@ CLR = {
     "dark_bg":  "#0f172a",
 }
 
+READY_HINT = "มองกล้องและจัดใบหน้าให้อยู่กลางกรอบ"
+POSITION_HINTS = {
+    "too_far": "ขยับเข้าใกล้กล้องจนใบหน้าใหญ่ขึ้น",
+    "off_center": "จัดใบหน้าให้อยู่กลางกรอบและเห็นใบหน้าครบ",
+}
+
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
+
+
+@dataclass(frozen=True)
+class ScanAttempt:
+    number: int
+    generation: int
+
+
+class FaceDetectorUnavailable(RuntimeError):
+    pass
+
+
+def configure_diagnostics():
+    try:
+        path = registration_path().with_name("gatekeeper.log")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(path, maxBytes=512 * 1024, backupCount=2, encoding="utf-8")
+        handler.setFormatter(Formatter("%(asctime)s %(levelname)s %(message)s"))
+        LOGGER.setLevel(INFO)
+        LOGGER.addHandler(handler)
+    except OSError:
+        pass
 
 
 class GatekeeperDemo(ctk.CTk):
@@ -94,14 +127,19 @@ class GatekeeperDemo(ctk.CTk):
         self.in_cooldown    = False
         self._cooldown_left = 0
         self._frame_count   = 0
+        self._scan_number = 0
+        self._active_scan = None
 
         self._stop_event = threading.Event()
         self._ui_events = queue.Queue()
         self._workers = []
         self._scan_client = ScanClient()
+        self._denial_auditor = DenialAuditor(self._stop_event, API_URL, LAB_CODE)
         self._camera = None
         self._camera_generation = 0
         self._camera_searching = False
+        self._camera_missing = False
+        self._detector_failed = False
         self._preview_sequence = None
         self._preview_image = None
         self._faces_at = 0.0
@@ -200,21 +238,41 @@ class GatekeeperDemo(ctk.CTk):
         self._workers.append(worker)
         worker.start()
 
-    def _post_ui(self, callback, *args, generation=None):
+    def _post_ui(self, callback, *args, generation=None, attempt=None):
         if not self._stop_event.is_set():
-            self._ui_events.put((generation, callback, args))
+            self._ui_events.put((generation, attempt, callback, args))
 
     def _drain_ui_events(self):
         if self._stop_event.is_set():
             return
         for _ in range(32):
             try:
-                generation, callback, args = self._ui_events.get_nowait()
+                generation, attempt, callback, args = self._ui_events.get_nowait()
             except queue.Empty:
                 break
-            if generation is None or generation == self._camera.generation:
+            if generation is not None and generation != self._camera.generation:
+                continue
+            if attempt is None or self._scan_is_current(attempt):
                 callback(*args)
         self.after(40, self._drain_ui_events)
+
+    def _begin_scan(self, generation):
+        self._scan_number += 1
+        self._active_scan = ScanAttempt(self._scan_number, generation)
+        self.is_scanning = True
+        self._last_faces = []
+        return self._active_scan
+
+    def _after_scan(self, delay, callback, *args, check_camera=True):
+        attempt = self._active_scan
+
+        def handle():
+            if attempt is None or self._stop_event.is_set() or attempt is not self._active_scan:
+                return
+            if not check_camera or self._scan_is_current(attempt):
+                callback(*args)
+
+        self.after(delay, handle)
 
     def _setup_ui(self):
         self._build_camera_panel()
@@ -376,20 +434,28 @@ class GatekeeperDemo(ctk.CTk):
             try:
                 save_camera_index(index)
             except OSError:
-                print("[Gatekeeper] could not save camera preference")
+                LOGGER.warning("stage=camera_preference outcome=write_failed")
 
     def _init_hardware(self):
         self._camera = CameraStream(self._current_cam_index, stop_event=self._stop_event)
         self._camera.start()
         self._start_worker(self._detect_loop)
+        self._start_worker(self._denial_auditor.run)
         self._start_worker(self._load_models)
         self._display_loop()
 
     def _detect_faces(self, frame):
         with self._detector_lock:
-            return self.detector.detect(frame)
+            try:
+                if self.detector is None:
+                    self.detector = FaceDetector(BASE_DIR)
+                return self.detector.detect(frame)
+            except Exception as error:
+                self.detector = None
+                raise FaceDetectorUnavailable from error
 
     def _detect_loop(self):
+        failed = False
         while not self._stop_event.is_set():
             try:
                 packet = self._detect_queue.get(timeout=0.1)
@@ -397,25 +463,49 @@ class GatekeeperDemo(ctk.CTk):
                 continue
             if packet.generation != self._camera.generation or time.monotonic() - packet.captured_at > 1.0:
                 continue
-            faces = self._detect_faces(packet.frame)
+            try:
+                faces = self._detect_faces(packet.frame)
+            except FaceDetectorUnavailable as error:
+                if not failed:
+                    LOGGER.warning("stage=face_detector outcome=failed error=%s", type(error.__cause__).__name__)
+                failed = True
+                self._post_ui(self._show_detector_unavailable, generation=packet.generation)
+                self._stop_event.wait(1.0)
+                continue
+            if failed:
+                LOGGER.info("stage=face_detector outcome=recovered")
+                failed = False
             self._post_ui(self._accept_faces, packet, faces, generation=packet.generation)
+
+    def _show_detector_unavailable(self):
+        self._last_faces = []
+        if not self._detector_failed:
+            self._detector_failed = True
+            if not self.is_scanning and not self.in_cooldown:
+                self._show_ready_state()
 
     def _accept_faces(self, packet, faces):
         if not self.is_scanning and time.monotonic() - packet.captured_at <= 1.0:
+            if self._detector_failed:
+                self._detector_failed = False
+                self._show_ready_state()
             self._last_faces = faces
             self._faces_at = packet.captured_at
 
     def _load_models(self):
+        started = time.monotonic()
         try:
             self.detector = FaceDetector(BASE_DIR)
             self.anti_spoof, self.model_path = load_liveness(BASE_DIR)
-            print("[Gatekeeper] liveness runtime loaded OK.")
+            LOGGER.info("stage=model_load outcome=ready elapsed_ms=%.0f", (time.monotonic() - started) * 1000)
             self._post_ui(self._models_ready)
 
         except Exception as e:
-            print(f"[Gatekeeper] model load FAILED: {e}")
-            err_msg = str(e)[:60]
-            self._post_ui(self._set_status, "MODEL ERROR", CLR["denied"], err_msg)
+            LOGGER.error("stage=model_load outcome=failed error=%s", type(e).__name__)
+            self._post_ui(
+                self._set_status, "MODEL ERROR", CLR["denied"],
+                "เปิดโมเดลตรวจใบหน้าไม่ได้ กรุณาติดต่อผู้ดูแล",
+            )
 
     # ──────────────────────────────────────────────────────────────────────
     # DISPLAY LOOP (main thread)
@@ -425,11 +515,26 @@ class GatekeeperDemo(ctk.CTk):
         self.models_loaded = True
         self._reset_state()
 
+    def _update_camera_availability(self, available):
+        missing = not available
+        if missing == self._camera_missing:
+            return
+        self._camera_missing = missing
+        LOGGER.info("stage=camera outcome=%s", "no_fresh_frame" if missing else "frame_available")
+        if missing:
+            self._last_faces = []
+            self._preview_image = None
+            self._preview_sequence = None
+            self.video_label.configure(image=None, text="กำลังรอภาพจากกล้อง...")
+        if self.models_loaded and not self.is_scanning and not self.in_cooldown:
+            self._show_ready_state()
+
     def _display_loop(self):
         if self._stop_event.is_set():
             return
         self._sync_camera()
         packet = self._camera.snapshot()
+        self._update_camera_availability(packet is not None)
         if packet is None or packet.sequence == self._preview_sequence:
             self.after(CONFIG["DISPLAY_INTERVAL_MS"], self._display_loop)
             return
@@ -437,11 +542,9 @@ class GatekeeperDemo(ctk.CTk):
         self._remember_camera(packet.generation)
         # Only the preview is mutable; AI and uploads share raw pixels.
         frame = packet.frame.copy()
-        h, w   = frame.shape[:2]
-        cx, cy = w // 2, h // 2
-        oval_a, oval_b = 110, 145
+        center, axes = face_guide(frame.shape)
 
-        cv2.ellipse(frame, (cx, cy), (oval_a, oval_b), 0, 0, 360, (80, 80, 80), 1)
+        cv2.ellipse(frame, center, axes, 0, 0, 360, (80, 80, 80), 1)
 
         if (
             self.models_loaded
@@ -460,24 +563,22 @@ class GatekeeperDemo(ctk.CTk):
 
             faces = self._last_faces if time.monotonic() - self._faces_at <= 1.0 else []
             if len(faces) > 1:
-                cv2.putText(frame, "กรุณาเข้าทีละคน", (w//2 - 120, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 80, 255), 2)
-                self.after(0, lambda: self.sub_label.configure(text="⚠  กรุณาเข้าทีละคน"))
-
+                self._set_ready_hint("กรุณาสแกนใบหน้าทีละคน")
             elif len(faces) == 1:
-                x, y, fw, fh = faces[0]
-
-                cv2.rectangle(frame, (x, y), (x+fw, y+fh), (255, 200, 0), 2)
-                for px, py, dx, dy in [(x,y,1,1),(x+fw,y,-1,1),(x,y+fh,1,-1),(x+fw,y+fh,-1,-1)]:
-                    cv2.line(frame, (px,py), (px+dx*18,py), (0,255,255), 3)
-                    cv2.line(frame, (px,py), (px,py+dy*18), (0,255,255), 3)
-
-                cv2.ellipse(frame, (cx,cy), (oval_a,oval_b), 0, 0, 360, (56,189,248), 2)
-
-                self.is_scanning = True
-                self._last_faces = []
-                self.status_label.configure(text="ANALYZING...", text_color=CLR["warning"])
-                self.sub_label.configure(text="กำลังตรวจสอบ — กรุณาขยับศีรษะเล็กน้อย")
-                self._start_worker(self._run_liveness, packet.generation)
+                face = faces[0]
+                issue = face_position_issue(frame.shape, face)
+                x, y, fw, fh = face
+                color = (0, 158, 245) if issue else (56, 189, 248)
+                cv2.rectangle(frame, (x, y), (x + fw, y + fh), color, 2)
+                if issue:
+                    self._set_ready_hint(POSITION_HINTS[issue])
+                else:
+                    cv2.ellipse(frame, center, axes, 0, 0, 360, color, 2)
+                    attempt = self._begin_scan(packet.generation)
+                    self._set_status("ANALYZING...", CLR["warning"], "มองตรงเข้ากล้องค้างไว้สักครู่")
+                    self._start_worker(self._run_liveness, attempt)
+            elif not self._detector_failed:
+                self._set_ready_hint(READY_HINT)
 
         image = Image.fromarray(cv2.cvtColor(cv2.flip(frame, 1), cv2.COLOR_BGR2RGBA))
         if self._preview_image is None:
@@ -492,44 +593,55 @@ class GatekeeperDemo(ctk.CTk):
     # LIVENESS
     # ──────────────────────────────────────────────────────────────────────
 
-    def _scan_is_current(self, generation):
-        return not self._stop_event.is_set() and generation == self._camera.generation
+    def _scan_is_current(self, attempt):
+        return (
+            not self._stop_event.is_set()
+            and attempt is self._active_scan
+            and attempt.generation == self._camera.generation
+        )
 
-    def _run_liveness(self, generation):
+    def _prompt_for_motion(self, attempt):
+        self._post_ui(
+            self._set_status,
+            "MOVE SLIGHTLY",
+            CLR["warning"],
+            "มองกล้องไว้ แล้วขยับศีรษะไปทางซ้ายหรือขวาเล็กน้อย",
+            attempt=attempt,
+        )
+
+    def _run_liveness(self, attempt):
+        started = time.monotonic()
         try:
-            if not self._scan_is_current(generation):
+            if not self._scan_is_current(attempt):
                 return
             result = collect_liveness(
                 snapshot=self._camera.snapshot, detect=self._detect_faces,
                 predict=lambda crop: self.anti_spoof.predict(crop, self.model_path)[0][1],
-                is_current=self._scan_is_current, stop_event=self._stop_event,
-                generation=generation, threshold=CONFIG["LIVENESS_THRESHOLD"],
+                is_current=lambda _: self._scan_is_current(attempt), stop_event=self._stop_event,
+                generation=attempt.generation, threshold=CONFIG["LIVENESS_THRESHOLD"],
                 sample_count=CONFIG["LIVENESS_SAMPLE_COUNT"],
                 required_passes=CONFIG["LIVENESS_REQUIRED_PASSES"],
                 interval=CONFIG["LIVENESS_SAMPLE_INTERVAL_SEC"],
                 timeout=CONFIG["LIVENESS_CAPTURE_TIMEOUT_SEC"],
                 min_motion=CONFIG["LIVENESS_MIN_MOTION_SCORE"],
                 crop_scale=CONFIG["LIVENESS_CROP_SCALE"],
+                on_motion_needed=lambda: self._prompt_for_motion(attempt),
             )
             if result is None:
                 return
             decision = result.decision
             identity_frame = result.identity_frame
-            print(
-                "[Gatekeeper] liveness samples="
-                f"{decision.sample_count}/{CONFIG['LIVENESS_SAMPLE_COUNT']} "
-                f"passes={decision.passed_samples} "
-                f"motion={decision.motion_detected} reason={decision.reason}"
+            LOGGER.info(
+                "scan=%d stage=liveness samples=%d passes=%d motion=%s reason=%s elapsed_ms=%.0f",
+                attempt.number, decision.sample_count, decision.passed_samples,
+                decision.motion_detected, decision.reason, (time.monotonic() - started) * 1000,
             )
-            if not self._scan_is_current(generation):
+            if not self._scan_is_current(attempt):
                 return
             if not decision.accepted:
-                _, detail = self._identify_face(
-                    None, decision.score,
-                    liveness_passed=False,
-                    liveness_reason=decision.reason,
-                )
-                self._post_ui(self._show_identity_result, False, decision.score, detail, generation=generation)
+                detail = local_denial_detail(decision.reason)
+                self._post_ui(self._show_identity_result, False, decision.score, detail, attempt=attempt)
+                self._denial_auditor.submit(attempt.number, self.registration, decision.score, decision.reason)
                 return
 
             self._post_ui(
@@ -537,27 +649,41 @@ class GatekeeperDemo(ctk.CTk):
                 "VERIFYING ACCESS...",
                 CLR["warning"],
                 "กำลังยืนยันตัวตนและตรวจสิทธิ์เข้าห้อง",
-                generation=generation,
+                attempt=attempt,
             )
-            verified, detail = self._identify_face(identity_frame, decision.score)
-            self._post_ui(self._show_identity_result, verified, decision.score, detail, generation=generation)
+            started = time.monotonic()
+            verified, detail = self._identify_face(identity_frame, decision.score, attempt=attempt)
+            reason = getattr(detail, "code", "")
+            known_reason = reason in DENIAL_MESSAGES or reason in {"connection_failed", "backend_timeout", "scan_cancelled"}
+            outcome = "granted" if verified else reason if known_reason else "not_granted"
+            LOGGER.info(
+                "scan=%d stage=verify_access outcome=%s elapsed_ms=%.0f",
+                attempt.number, outcome, (time.monotonic() - started) * 1000,
+            )
+            self._post_ui(self._show_identity_result, verified, decision.score, detail, attempt=attempt)
+        except FaceDetectorUnavailable:
+            LOGGER.warning("scan=%d stage=face_detector outcome=failed", attempt.number)
+            code = "face_detector_unavailable"
+            self._post_ui(
+                self._show_identity_result, False, 0.0, ScanDetail(DENIAL_MESSAGES[code], code),
+                attempt=attempt,
+            )
         except Exception as e:
-            print(f"[Gatekeeper] liveness error: {e}")
+            LOGGER.error("scan=%d stage=scan outcome=failed error=%s", attempt.number, type(e).__name__)
             self._post_ui(
                 self._show_identity_result, False, 0.0,
                 "ประมวลผลภาพไม่ได้ กรุณาลองใหม่ หากยังพบปัญหาให้ติดต่อผู้ดูแล",
-                generation=generation,
+                attempt=attempt,
             )
 
-    def _identify_face(self, frame, liveness_score, *, liveness_passed=True, liveness_reason=None):
+    def _identify_face(self, frame, liveness_score, *, attempt):
         """Require an explicit, audited server authorization before granting."""
         registration = self.registration or {}
         api_url = str(registration.get("api_url") or API_URL).rstrip("/")
         return self._scan_client.verify(
             api_url, registration, frame, liveness_score,
             stop_event=self._stop_event,
-            liveness_passed=liveness_passed,
-            liveness_reason=liveness_reason,
+            is_current=lambda: self._scan_is_current(attempt),
             lab_code=LAB_CODE,
         )
 
@@ -581,7 +707,7 @@ class GatekeeperDemo(ctk.CTk):
                 target=lambda: [winsound.Beep(1000, 120), winsound.Beep(1200, 120)],
                 daemon=True,
             ).start()
-            self.after(CONFIG["RESET_DELAY_MS"], self._reset_state)
+            self._after_scan(CONFIG["RESET_DELAY_MS"], self._reset_state)
             return
 
         self._set_status(denial_title(detail), CLR["denied"], detail)
@@ -592,7 +718,7 @@ class GatekeeperDemo(ctk.CTk):
         )
         self.score_bar.configure(progress_color=CLR["denied"])
         threading.Thread(target=lambda: winsound.Beep(400, 600), daemon=True).start()
-        self.after(CONFIG["RESET_DELAY_MS"], self._start_cooldown)
+        self._after_scan(CONFIG["RESET_DELAY_MS"], self._start_cooldown)
 
     # ──────────────────────────────────────────────────────────────────────
     # RESULT
@@ -607,17 +733,22 @@ class GatekeeperDemo(ctk.CTk):
             self.score_badge.configure(text=f"  Score: {score:.2f}  ", fg_color="#0ea5e9", text_color="white")
             self.score_bar.configure(progress_color=CLR["granted"])
             threading.Thread(target=lambda: [winsound.Beep(1000,120), winsound.Beep(1200,120)], daemon=True).start()
-            self.after(CONFIG["RESET_DELAY_MS"], self._reset_state)
+            self._after_scan(CONFIG["RESET_DELAY_MS"], self._reset_state)
         else:
             self._set_status("ACCESS DENIED ✗", CLR["denied"], detail or "ตรวจพบการหลอกลวง")
             self.score_badge.configure(text=f"  Score: {score:.2f}  ", fg_color="#dc2626", text_color="white")
             self.score_bar.configure(progress_color=CLR["denied"])
             threading.Thread(target=lambda: winsound.Beep(400, 600), daemon=True).start()
-            self.after(CONFIG["RESET_DELAY_MS"], self._start_cooldown)
+            self._after_scan(CONFIG["RESET_DELAY_MS"], self._start_cooldown)
 
     def _set_status(self, text: str, color: str, sub: str):
         self.status_label.configure(text=text, text_color=color)
         self.sub_label.configure(text=sub)
+
+    def _set_ready_hint(self, text):
+        if self._ready_hint != text:
+            self._ready_hint = text
+            self.sub_label.configure(text=text)
 
     # ──────────────────────────────────────────────────────────────────────
     # COOLDOWN
@@ -634,7 +765,7 @@ class GatekeeperDemo(ctk.CTk):
         if self._cooldown_left > 0:
             self.cooldown_label.configure(text=f"🚫  ระบบล็อกชั่วคราว  {self._cooldown_left} วินาที")
             self._cooldown_left -= 1
-            self.after(1000, self._tick_cooldown)
+            self._after_scan(1000, self._tick_cooldown, check_camera=False)
         else:
             self.cooldown_frame.pack_forget()
             self.in_cooldown = False
@@ -645,7 +776,8 @@ class GatekeeperDemo(ctk.CTk):
     # ──────────────────────────────────────────────────────────────────────
 
     def _reset_state(self):
-        self._set_status("READY TO SCAN", CLR["ready"], "หันหน้าเข้าหากล้อง")
+        self._active_scan = None
+        self._show_ready_state()
         self.score_badge.configure(text="", fg_color="transparent")
         self.score_bar.set(0)
         self.score_bar.configure(progress_color=CLR["ready"])
@@ -653,12 +785,23 @@ class GatekeeperDemo(ctk.CTk):
         self.is_scanning  = False
         self._last_faces  = []
 
+    def _show_ready_state(self):
+        self._ready_hint = READY_HINT
+        if self._camera_searching:
+            return
+        if self._camera_missing:
+            self._set_status("WAITING FOR CAMERA", CLR["warning"], "ยังไม่มีภาพจากกล้อง กรุณาตรวจสอบการเชื่อมต่อ")
+        elif self._detector_failed:
+            self._set_status("DETECTOR RECOVERING", CLR["warning"], "กำลังกู้คืนตัวตรวจใบหน้า")
+        else:
+            self._set_status("READY TO SCAN", CLR["ready"], self._ready_hint)
+
     def _force_result(self, is_real: bool):
         if not DEV_MOCK_ENABLED or self.is_scanning or not self.models_loaded or self.in_cooldown:
             return
-        self.is_scanning = True
+        self._begin_scan(self._camera.generation)
         self._set_status("VERIFYING...", CLR["warning"], "")
-        self.after(800, self._show_result, is_real, 0.95 if is_real else 0.18)
+        self._after_scan(800, self._show_result, is_real, 0.95 if is_real else 0.18)
 
     def on_closing(self):
         if self._stop_event.is_set():
@@ -698,6 +841,7 @@ if __name__ == "__main__":
             report = {"ok": False, "error_type": type(exc).__name__}
         Path(sys.argv[2]).write_text(json.dumps(report, indent=2), encoding="utf-8")
         raise SystemExit(0 if report["ok"] else 1)
+    configure_diagnostics()
     app = GatekeeperDemo(force_registration="--register" in sys.argv[1:])
     app.protocol("WM_DELETE_WINDOW", app.on_closing)
     app.mainloop()

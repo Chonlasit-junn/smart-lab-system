@@ -30,7 +30,7 @@ def kiosk():
         _frame_queue=frames, models_loaded=False, video_label=Mock(), after=Mock(),
         _display_loop=Mock(), _stop_event=threading.Event(), _preview_image=None,
         _camera_generation=0, _last_faces=[],
-        _remember_camera=Mock(),
+        _remember_camera=Mock(), _update_camera_availability=Mock(),
     )
     if hasattr(app, "CameraStream"):
         instance._camera = SimpleNamespace(snapshot=lambda: SimpleNamespace(

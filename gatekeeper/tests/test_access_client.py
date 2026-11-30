@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import requests
 
-from access_client import DENIAL_MESSAGES, ScanClient, verify_scan, denial_title
+from access_client import DENIAL_MESSAGES, DenialAuditor, ScanClient, ScanDetail, verify_scan, denial_title
 
 
 def response(status, payload):
@@ -23,6 +23,7 @@ class AccessClientTests(unittest.TestCase):
             ("liveness_face_changed", "PLEASE TRY AGAIN"),
             ("face_not_detected", "PLEASE TRY AGAIN"),
             ("face_too_small", "PLEASE TRY AGAIN"),
+            ("face_match_ambiguous", "PLEASE TRY AGAIN"),
             ("scan_history_unavailable", "SYSTEM UNAVAILABLE"),
             ("booking_required", "ACCESS DENIED ✗"),
             ("guest_approval_required", "ACCESS DENIED ✗"),
@@ -126,7 +127,9 @@ class AccessClientTests(unittest.TestCase):
         )
         self.assertFalse(accepted)
         self.assertEqual(detail, DENIAL_MESSAGES["liveness_no_motion"])
+        self.assertEqual(detail.scan_id, 42)
         request = client.post.call_args.kwargs
+        self.assertEqual(request["timeout"], (3, 5))
         self.assertNotIn("files", request)
         self.assertEqual(request["data"]["liveness_passed"], "false")
         self.assertEqual(request["data"]["liveness_reason"], "no_motion")
@@ -200,6 +203,38 @@ class AccessClientTests(unittest.TestCase):
             worker.join(1)
             self.assertFalse(worker.is_alive())
             self.assertFalse(result[0][0])
+            factory.return_value.post.assert_not_called()
+            client.close()
+
+    def test_audit_worker_sends_snapshot_of_registration_and_no_photo(self):
+        stop = threading.Event()
+        auditor = DenialAuditor(stop, "https://backend.example", "LAB01")
+        registration = self.registration.copy()
+        auditor.submit(7, registration, .95, "no_motion")
+        registration["lab_code"] = "LAB02"
+        with patch("access_client.ScanClient") as factory:
+            client = factory.return_value
+
+            def verify(*_args, **_kwargs):
+                stop.set()
+                return False, ScanDetail("no motion", "liveness_no_motion", 42)
+
+            client.verify.side_effect = verify
+            auditor.run()
+        client.verify.assert_called_once_with(
+            "https://backend.example", self.registration, None, .95, stop_event=stop,
+            liveness_passed=False, liveness_reason="no_motion", lab_code="LAB01",
+        )
+        client.close.assert_called_once()
+
+    def test_stale_scan_does_not_send_when_transport_lock_is_available(self):
+        with patch("access_client.requests.Session") as factory:
+            client = ScanClient()
+            accepted, detail = client.verify(
+                "https://backend.example", self.registration, self.frame, .90, is_current=lambda: False,
+            )
+            self.assertFalse(accepted)
+            self.assertEqual(detail.code, "scan_cancelled")
             factory.return_value.post.assert_not_called()
             client.close()
 
