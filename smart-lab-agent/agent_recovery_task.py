@@ -19,6 +19,10 @@ TASK_NAME = r"\Smart Lab Agent Recovery"
 RECOVERY_EXECUTABLE = "SmartLabAgentRecovery.exe"
 TASK_NAMESPACE = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 TASK_DESCRIPTION = "Reopen Smart Lab Agent if it stops in the Lab Windows account."
+RECOVERY_FINAL_RESULTS = frozenset({
+    "created", "updated", "already_configured", "not_installed",
+    "task_disabled", "task_conflict", "recovery_executable_missing",
+})
 
 
 def installed_recovery_executable() -> Path | None:
@@ -77,31 +81,45 @@ def recovery_task_xml(executable: Path, account_sid: str) -> str:
 """
 
 
-def _upgrade_task_xml(existing_xml, agent, helper, account_sid):
+def _inspect_existing_task(existing_xml, agent, helper, account_sid):
     namespace = {"": TASK_NAMESPACE}
     try:
         task = ElementTree.fromstring(existing_xml)
     except ElementTree.ParseError:
-        return None
+        return "task_conflict", None
     if (
         task.findtext("RegistrationInfo/Description", namespaces=namespace) != TASK_DESCRIPTION
         or task.findtext("Principals/Principal/UserId", namespaces=namespace) != account_sid
-        or task.findtext("Settings/Enabled", namespaces=namespace) == "false"
     ):
-        return None
+        return "task_conflict", None
+    if task.findtext("Settings/Enabled", default="true", namespaces=namespace).strip().casefold() in {"false", "0"}:
+        return "task_disabled", None
+    triggers = task.findall("Triggers/TimeTrigger", namespace)
+    if not any(
+        trigger.findtext("Repetition/Interval", namespaces=namespace)
+        and trigger.findtext("Enabled", default="true", namespaces=namespace).strip().casefold() not in {"false", "0"}
+        for trigger in triggers
+    ):
+        return "task_conflict", None
     actions = task.find("Actions", namespace)
     if actions is None or len(actions) != 1:
-        return None
+        return "task_conflict", None
     command = actions.find("Exec/Command", namespace)
     arguments = actions.find("Exec/Arguments", namespace)
+    if (
+        command is not None
+        and os.path.normcase((command.text or "").strip()) == os.path.normcase(str(helper))
+        and (arguments is None or not (arguments.text or "").strip())
+    ):
+        return "already_configured", None
     if (
         command is None or Path(command.text or "").name.casefold() != "powershell.exe"
         or arguments is None or arguments.text != _legacy_recovery_arguments(agent)
     ):
-        return None
+        return "task_conflict", None
     command.text = str(helper)
     actions[0].remove(arguments)
-    return ElementTree.tostring(task, encoding="unicode", default_namespace=None)
+    return "updated", ElementTree.tostring(task, encoding="unicode")
 
 
 def ensure_recovery_task() -> str:
@@ -118,9 +136,6 @@ def ensure_recovery_task() -> str:
         stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
-    armed = subprocess.run([str(helper), "--arm"], **run_options)
-    if armed.returncode:
-        return f"recovery_arm_failed_{armed.returncode}"
     existing = subprocess.run([schtasks, "/Query", "/TN", TASK_NAME, "/XML"], **run_options)
 
     identity = subprocess.run(
@@ -133,11 +148,18 @@ def ensure_recovery_task() -> str:
         return "account_lookup_failed"
 
     if existing.returncode == 0:
-        task_xml = _upgrade_task_xml(existing.stdout, executable, helper, account[1])
-        if task_xml is None:
-            return "already_configured"
+        result, task_xml = _inspect_existing_task(existing.stdout, executable, helper, account[1])
+        if result in {"task_disabled", "task_conflict"}:
+            return result
     else:
+        result = "created"
         task_xml = recovery_task_xml(helper, account[1])
+
+    armed = subprocess.run([str(helper), "--arm"], **run_options)
+    if armed.returncode:
+        return f"recovery_arm_failed_{armed.returncode}"
+    if task_xml is None:
+        return result
 
     with tempfile.TemporaryDirectory(prefix="smart-lab-recovery-") as temp_dir:
         xml_file = Path(temp_dir) / "task.xml"
@@ -150,4 +172,4 @@ def ensure_recovery_task() -> str:
         )
     if created.returncode:
         return f"create_failed_{created.returncode}"
-    return "updated" if existing.returncode == 0 else "created"
+    return result

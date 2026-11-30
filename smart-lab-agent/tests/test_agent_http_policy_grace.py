@@ -182,7 +182,7 @@ class AgentHttpTests(unittest.TestCase):
     def test_successful_heartbeat_refreshes_the_server_clock(self):
         instance = SimpleNamespace(
             flush_outbox=Mock(), current_access_token="test-token", current_session_id=12,
-            heartbeat_timer=SimpleNamespace(stop=Mock()), info_bar=None,
+            heartbeat_timer=SimpleNamespace(stop=Mock()), info_bar=None, retry_outbox=Mock(),
         )
         server_time = "2026-11-11T02:01:00+00:00"
         booking_ends_at = "2026-11-11T10:00:00+00:00"
@@ -202,7 +202,34 @@ class AgentHttpTests(unittest.TestCase):
             instance.booking_ends_at,
             datetime.fromisoformat(booking_ends_at),
         )
-        sync_clock.assert_called_once_with(server_time)
+        sync_clock.assert_called_once_with(server_time, result["received_at"])
+        instance.flush_outbox.assert_not_called()
+        instance.retry_outbox.assert_called_once_with()
+
+    def test_only_authoritative_missing_session_404_locks_agent(self):
+        instance = SimpleNamespace(current_session_id=12, heartbeat_timer=Mock(), info_bar=None)
+        with patch.object(agent, "_lock_session_and_notify") as lock:
+            agent.SmartLabAgent._handle_heartbeat_result(instance, 12, {"status": 404, "detail": "Not Found"}, None)
+            lock.assert_not_called()
+            agent.SmartLabAgent._handle_heartbeat_result(
+                instance, 12, {"status": 404, "detail": "Session not found."}, None,
+            )
+            self.assertEqual(lock.call_args.args[:2], (instance, 12))
+
+    def test_login_waits_for_pending_local_session_close(self):
+        overlay = agent.LoginOverlay.__new__(agent.LoginOverlay)
+        overlay.agent = SimpleNamespace(
+            flush_outbox=Mock(), outbox=Mock(), get_or_create_session_attempt=Mock(),
+        )
+        overlay.agent.outbox.has_pending_end_for_device.return_value = True
+        with patch.object(agent, "REGISTERED_DEVICE_ID", "test-device"), patch.object(
+            agent, "post_with_retry", return_value=make_response(200, {"access_token": "test-token"}),
+        ) as post:
+            result = overlay._authenticate_and_start_session("test@example.com", "test")
+        self.assertEqual(result["kind"], "session_end_pending")
+        overlay.agent.outbox.has_pending_end_for_device.assert_called_once_with("test-device")
+        overlay.agent.get_or_create_session_attempt.assert_not_called()
+        post.assert_called_once()
 
     def test_closed_session_request_retries_with_a_fresh_key(self):
         overlay = agent.LoginOverlay.__new__(agent.LoginOverlay)
@@ -1576,6 +1603,23 @@ class AgentMaintenanceControlTests(unittest.TestCase):
         ):
             self.assertTrue(agent.SmartLabAgent.start_device_control_polling(instance))
 
+    def test_transient_recovery_setup_retries_but_disabled_task_does_not(self):
+        instance = agent.SmartLabAgent.__new__(agent.SmartLabAgent)
+        instance._recovery_task_checked = False
+        instance._recovery_task_attempts = 0
+        instance.background_tasks = Mock()
+        with patch.object(agent, "_append_agent_diagnostic"), patch.object(agent.QTimer, "singleShot") as retry:
+            instance._configure_recovery_task()
+            self.assertFalse(instance._recovery_task_checked)
+            instance._handle_recovery_task_setup("create_failed_1", None)
+            retry.assert_called_once_with(30_000, instance._configure_recovery_task)
+            instance._configure_recovery_task()
+            instance._handle_recovery_task_setup("task_disabled", None)
+            instance._configure_recovery_task()
+        self.assertTrue(instance._recovery_task_checked)
+        self.assertEqual(instance.background_tasks.submit.call_count, 2)
+        self.assertEqual(retry.call_count, 1)
+
     def test_session_cleanup_runs_when_reporting_raises(self):
         instance = agent.SmartLabAgent.__new__(agent.SmartLabAgent)
         instance.current_session_id = 42
@@ -1645,6 +1689,41 @@ class AgentMaintenanceControlTests(unittest.TestCase):
         instance._recover_interrupted_session.assert_not_called()
         instance.outbox.forget_session.assert_called_once_with(42)
         self.assertIsNone(instance.recovery_session)
+
+    def test_partial_cleanup_retains_marker_and_retries_only_failed_phase(self):
+        from agent_cleanup import CleanupReport
+        instance = agent.SmartLabAgent.__new__(agent.SmartLabAgent)
+        instance.recovery_session = (42, ["old.txt"], ["downloads"])
+        instance.login_screen = Mock()
+        instance.outbox = Mock()
+        instance._queue_outbox = Mock(return_value=True)
+        instance.retry_outbox = Mock()
+        with patch.multiple(agent, SESSION_CLEANUP_ENABLED=True, REGISTERED_DEVICE_ID="test-device"), patch.object(
+            agent, "SessionCleanupManager",
+        ) as factory, patch.object(agent, "_append_agent_diagnostic"):
+            cleanup = factory.return_value
+            cleanup.download_snapshot = ["old.txt"]
+            cleanup.download_snapshot_roots = ["downloads"]
+            cleanup.download_cutoff_ns = 123
+            cleanup.cleanup.side_effect = [
+                CleanupReport(errors=["browser_data"], failed_steps=["browser_data"]),
+                CleanupReport(),
+            ]
+            instance._recover_interrupted_session()
+            instance.outbox.forget_session.assert_not_called()
+            self.assertEqual(instance._cleanup_retry["steps"], ["browser_data"])
+            self.assertEqual(
+                instance.outbox.remember_session.call_args.kwargs["cleanup_retry"],
+                {"steps": ["browser_data"], "download_cutoff_ns": 123},
+            )
+            instance._recover_interrupted_session()
+            self.assertEqual(cleanup.cleanup.call_count, 1)
+            instance._cleanup_retry_requested = True
+            instance._recover_interrupted_session()
+            cleanup.cleanup.assert_called_with(["browser_data"])
+            instance._queue_outbox.assert_called_once()
+            instance.outbox.forget_session.assert_called_once_with(42)
+            self.assertIsNone(instance.recovery_session)
 
     def test_confirmed_maintenance_expires_when_backend_is_unreachable(self):
         now = datetime(2026, 11, 17, 2, tzinfo=timezone.utc)

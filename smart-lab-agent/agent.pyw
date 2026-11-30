@@ -16,7 +16,7 @@ from agent_device import get_agent_data_dir, installed_agent_setting, load_devic
 from agent_device import append_agent_diagnostic as _append_agent_diagnostic
 from agent_clock import ServerClock
 from agent_outbox import AgentOutbox
-from agent_recovery_task import ensure_recovery_task
+from agent_recovery_task import RECOVERY_FINAL_RESULTS, ensure_recovery_task
 from program_identity import program_usage_name, read_executable_identity
 from agent_policy import (
     DEFAULT_FALLBACK_RULES,
@@ -29,7 +29,7 @@ from agent_violation import (
     DEFAULT_WARNING_SECONDS,
     ViolationState,
 )
-from agent_cleanup import SessionCleanupManager
+from agent_cleanup import CLEANUP_STEPS, SessionCleanupManager
 from agent_window_events import WindowVisibilityMonitor
 from qt_runtime import prepare_qt_dll_search_path
 
@@ -50,8 +50,8 @@ def _utc_now():
     return SERVER_CLOCK.now_utc()
 
 
-def _sync_backend_clock(server_time):
-    return SERVER_CLOCK.sync(server_time)
+def _sync_backend_clock(server_time, received_at=None):
+    return SERVER_CLOCK.sync(server_time, received_at)
 
 
 def _parse_booking_deadline(value):
@@ -822,7 +822,12 @@ class LoginOverlay(QWidget):
         if getattr(self.agent, "device_control_mode", "active") != "active":
             return
         if getattr(self.agent, "recovery_session", None) is not None:
-            self._show_error("กำลังตรวจสอบ Session ที่ค้าง กรุณารอสักครู่")
+            if getattr(self.agent, "_cleanup_retry", None) is not None:
+                self._show_error("กำลังลองล้างข้อมูลที่ค้างอีกครั้ง หากยังไม่สำเร็จกรุณาแจ้งผู้ดูแล")
+                self.agent._cleanup_retry_requested = True
+                self.agent.poll_device_control()
+            else:
+                self._show_error("กำลังตรวจสอบ Session ที่ค้าง กรุณารอสักครู่")
             return
         if not self.login_btn.isEnabled():
             return
@@ -879,6 +884,9 @@ class LoginOverlay(QWidget):
 
         # Deliver any prior session's durable requests before claiming this device.
         self.agent.flush_outbox(limit=5)
+        outbox = getattr(self.agent, "outbox", None)
+        if outbox is not None and REGISTERED_DEVICE_ID and outbox.has_pending_end_for_device(REGISTERED_DEVICE_ID):
+            return {"kind": "session_end_pending"}
         client_session_id = self.agent.get_or_create_session_attempt(email)
         session_data = {
             "email": email,
@@ -990,6 +998,8 @@ class LoginOverlay(QWidget):
                 self._show_error("อีเมลหรือรหัสผ่านไม่ถูกต้อง")
             elif kind == "active_session":
                 self._show_error("ผู้ใช้หรือเครื่องนี้มี Session ที่ยังไม่จบอยู่")
+            elif kind == "session_end_pending":
+                self._show_error("กำลังยืนยันการจบ Session ก่อนหน้า กรุณารอสักครู่แล้วลองใหม่")
             elif kind == "booking_required":
                 self._show_error("ไม่มีรายการจอง Lab ที่ใช้งานได้ในขณะนี้ กรุณาจองก่อนเข้าใช้งาน")
             else:
@@ -1007,10 +1017,14 @@ class SmartLabAgent:
         self._outbox_state_lock = threading.Lock()
         self._pending_fallback_violations = []
         self.recovery_session = None
+        self._cleanup_retry = None
+        self._cleanup_retry_requested = True
         try:
             self.outbox = AgentOutbox()
             if REGISTERED_DEVICE_ID:
                 self.recovery_session = self.outbox.interrupted_session(REGISTERED_DEVICE_ID)
+                if self.recovery_session is not None:
+                    self._cleanup_retry = self.outbox.cleanup_retry(self.recovery_session[0])
             self._outbox_has_pending = bool(self.outbox.pending_count())
             print(f"Agent outbox: {self.outbox.path}")
         except Exception as e:
@@ -1034,6 +1048,7 @@ class SmartLabAgent:
         self._device_control_poll_in_flight = False
         self._last_device_control_error = None
         self._recovery_task_checked = False
+        self._recovery_task_attempts = 0
         self.policy_rules = []
         self.policy_version = None
         self.policy_source = None
@@ -1096,6 +1111,8 @@ class SmartLabAgent:
     def _queue_outbox(self, kind, payload, session_id=None, event_id=None):
         if self.outbox is None:
             return False
+        if kind == "end_session" and REGISTERED_DEVICE_ID:
+            payload = {**payload, "device_id": REGISTERED_DEVICE_ID}
         try:
             state_lock = getattr(self, "_outbox_state_lock", None)
             if state_lock is None:
@@ -1238,6 +1255,10 @@ class SmartLabAgent:
 
             try:
                 payload = json.loads(item["payload"])
+                if item["kind"] == "end_session" and payload.get("device_id") not in (None, REGISTERED_DEVICE_ID):
+                    self.outbox.mark_failed(item["event_id"], "Session belongs to a previous device registration.", 300)
+                    index += 1
+                    continue
                 payload = _with_device_credentials(payload)
                 response = post_with_retry(
                     f"{API_URL}{endpoint}",
@@ -1246,7 +1267,11 @@ class SmartLabAgent:
                     retries=1,
                     timeout=10,
                 )
-                if response is not None and 200 <= response.status_code < 300:
+                session_already_missing = (
+                    item["kind"] == "end_session" and response is not None
+                    and response.status_code == 404 and response_detail(response) == "Session not found."
+                )
+                if response is not None and (200 <= response.status_code < 300 or session_already_missing):
                     self.outbox.mark_sent(item["event_id"])
                     sent += 1
                     index += 1
@@ -1310,6 +1335,7 @@ class SmartLabAgent:
                 retries=1,
                 timeout=10,
             )
+            received_at = time.monotonic()
             if response is None:
                 return {"status": None, "detail": "Server did not respond."}
             if not 200 <= response.status_code < 300:
@@ -1321,7 +1347,7 @@ class SmartLabAgent:
                 payload = response.json()
             except (AttributeError, ValueError):
                 payload = {}
-            return {"status": response.status_code, **payload}
+            return {"status": response.status_code, **payload, "received_at": received_at}
 
         submitted = self.background_tasks.submit(
             "device-control",
@@ -1348,61 +1374,103 @@ class SmartLabAgent:
             return
 
         self._last_device_control_error = None
-        clock_synced = _sync_backend_clock(result.get("server_time"))
+        clock_synced = _sync_backend_clock(result.get("server_time"), result.get("received_at"))
         requested_status = result.get("control_status")
         if requested_status in {"active", "maintenance"}:
-            self.maintenance_expiry_timer.stop()
             deadline = _parse_booking_deadline(result.get("maintenance_until"))
             if requested_status == "maintenance" and clock_synced and deadline is not None:
+                self.maintenance_expiry_timer.stop()
                 remaining_ms = math.ceil((deadline - _utc_now()).total_seconds() * 1000)
                 if remaining_ms <= 0:
                     requested_status = "active"
                 elif remaining_ms <= 2_147_483_647:
                     self.maintenance_expiry_timer.start(remaining_ms)
+            elif requested_status == "active":
+                self.maintenance_expiry_timer.stop()
             self._apply_device_control_status(requested_status)
             if getattr(self, "recovery_session", None) is not None:
                 if requested_status == "maintenance":
                     # A confirmed Admin pause takes precedence over crash cleanup.
-                    self.outbox.forget_session(self.recovery_session[0])
+                    if self.outbox is not None:
+                        self.outbox.forget_session(self.recovery_session[0])
                     self.recovery_session = None
+                    self._cleanup_retry = None
                 else:
                     self._recover_interrupted_session()
 
     def _configure_recovery_task(self):
-        if getattr(self, "_recovery_task_checked", True):
+        if self._recovery_task_checked or self._recovery_task_attempts >= 3:
             return
-        self._recovery_task_checked = self.background_tasks.submit(
+        if self.background_tasks.submit(
             "recovery-task-setup", ensure_recovery_task, self._handle_recovery_task_setup,
-        )
+        ):
+            self._recovery_task_attempts += 1
 
-    @staticmethod
-    def _handle_recovery_task_setup(result, error):
+    def _handle_recovery_task_setup(self, result, error):
         if error is not None:
             result = f"failed error={type(error).__name__}"
-        _append_agent_diagnostic("agent-recovery-task.log", str(result))
+        self._recovery_task_checked = result in RECOVERY_FINAL_RESULTS
+        _append_agent_diagnostic(
+            "agent-recovery-task.log", f"attempt={self._recovery_task_attempts} result={result}",
+        )
+        if not self._recovery_task_checked and self._recovery_task_attempts < 3:
+            QTimer.singleShot(30_000, self._configure_recovery_task)
 
     def _recover_interrupted_session(self):
         session_id, download_snapshot, download_roots = self.recovery_session
+        retry = getattr(self, "_cleanup_retry", None)
+        if retry is not None and not self._cleanup_retry_requested:
+            return
         self.login_screen.reset_and_show()
         self.login_screen.repaint()
-        queued = self._queue_outbox(
-            kind="end_session",
-            payload={"session_id": session_id, "end_reason": "stale_cleanup"},
-            session_id=session_id,
-            event_id=f"end-session-{session_id}",
-        )
-        if not queued:
-            return
+        if retry is None:
+            queued = self._queue_outbox(
+                kind="end_session",
+                payload={"session_id": session_id, "end_reason": "stale_cleanup"},
+                session_id=session_id,
+                event_id=f"end-session-{session_id}",
+            )
+            if not queued:
+                return
+        self.retry_outbox()
 
         if SESSION_CLEANUP_ENABLED:
-            self.session_cleanup = SessionCleanupManager(
+            cleanup = SessionCleanupManager(
                 download_snapshot=download_snapshot,
                 download_snapshot_roots=download_roots,
+                **({"download_cutoff_ns": retry.get("download_cutoff_ns")} if retry is not None else {}),
             )
-            self._cleanup_session()
-        self.outbox.forget_session(session_id)
+            self.session_cleanup = cleanup
+            failed = self._cleanup_session() if retry is None else self._cleanup_session(retry["steps"])
+            if failed:
+                self._remember_failed_cleanup(session_id, cleanup, failed)
+                return
+        if self.outbox is not None:
+            self.outbox.forget_session(session_id)
         self.recovery_session = None
-        self.retry_outbox()
+        self._cleanup_retry = None
+
+    def _remember_failed_cleanup(self, session_id, cleanup, failed_steps):
+        files = sorted(map(str, cleanup.download_snapshot))
+        roots = sorted(map(str, cleanup.download_snapshot_roots))
+        self.recovery_session = (session_id, files, roots)
+        self._cleanup_retry = {
+            "steps": list(failed_steps), "download_cutoff_ns": cleanup.download_cutoff_ns,
+        }
+        self._cleanup_retry_requested = False
+        if self.outbox is not None and REGISTERED_DEVICE_ID:
+            try:
+                self.outbox.remember_session(
+                    session_id, REGISTERED_DEVICE_ID, files, roots, cleanup_retry=self._cleanup_retry,
+                )
+            except Exception as error:
+                _append_agent_diagnostic(
+                    "session-cleanup.log", f"cleanup_retry_save_failed error={type(error).__name__}",
+                )
+        if self.login_screen is not None:
+            self.login_screen._show_error(
+                "ล้างข้อมูล Session ยังไม่ครบ กดปลดล็อกเพื่อลองอีกครั้ง หรือติดต่อผู้ดูแล"
+            )
 
     def _resume_after_maintenance_expiry(self):
         # The server-issued lease has ended. Restore the login overlay even
@@ -1769,10 +1837,9 @@ class SmartLabAgent:
             retries=1,
             timeout=10,
         )
+        received_at = time.monotonic()
         booking_ends_at = None
         if response is not None and 200 <= response.status_code < 300:
-            # Successful heartbeat is also the reconnect signal for the outbox.
-            self.flush_outbox(limit=3)
             try:
                 payload = response.json()
                 server_time = payload.get("last_heartbeat_at")
@@ -1787,6 +1854,7 @@ class SmartLabAgent:
         return {
             "status": response.status_code if response is not None else None,
             "server_time": server_time,
+            "received_at": received_at,
             "booking_ends_at": booking_ends_at,
             "control_status": control_status,
             "detail": response_detail(response),
@@ -1800,19 +1868,19 @@ class SmartLabAgent:
             return
 
         if isinstance(result, dict):
-            _sync_backend_clock(result.get("server_time"))
+            _sync_backend_clock(result.get("server_time"), result.get("received_at"))
             if result.get("control_status") == "maintenance":
                 self._apply_device_control_status("maintenance")
                 return
             SmartLabAgent._update_booking_deadline(self, result.get("booking_ends_at"))
         status = result.get("status") if isinstance(result, dict) else None
-        if status in {403, 409}:
+        detail = result.get("detail", "") if isinstance(result, dict) else ""
+        if status in {403, 409} or (status == 404 and detail == "Session not found."):
             print("Session ไม่ active แล้ว กำลังกลับไปหน้า Login")
             self.heartbeat_timer.stop()
             booking_timer = getattr(self, "booking_deadline_timer", None)
             if booking_timer is not None:
                 booking_timer.stop()
-            detail = result.get("detail", "") if isinstance(result, dict) else ""
             if detail == "Session booking has ended.":
                 title = "หมดเวลาจอง Lab"
                 message = (
@@ -1832,6 +1900,8 @@ class SmartLabAgent:
                     "และกลับไปหน้าเข้าสู่ระบบ"
                 )
             _lock_session_and_notify(self, session_id, title, message)
+        elif status == 200:
+            self.retry_outbox()
         elif status is None:
             print("ส่ง heartbeat ไม่ได้: Server ไม่ตอบกลับ")
 
@@ -2590,16 +2660,16 @@ class SmartLabAgent:
                 _append_monitor_error_log(error_type)
                 self._last_track_usage_error = (error_type, now)
 
-    def _cleanup_session(self):
+    def _cleanup_session(self, steps=CLEANUP_STEPS):
         cleanup = self.session_cleanup
         self.session_cleanup = None
         if cleanup is None:
             reason = "initialization_failed" if SESSION_CLEANUP_ENABLED else "disabled_by_config"
             _append_agent_diagnostic("session-cleanup.log", f"skipped reason={reason}")
-            return
+            return ()
 
         try:
-            report = cleanup.cleanup()
+            report = cleanup.cleanup(steps)
             _append_agent_diagnostic(
                 "session-cleanup.log",
                 f"closed={report.closed_processes} forced={report.force_closed_processes} "
@@ -2615,11 +2685,13 @@ class SmartLabAgent:
             )
             if report.errors:
                 print(f"Session Cleanup มีบางส่วนทำไม่สำเร็จ: {', '.join(report.errors)}")
+            return tuple(report.failed_steps)
         except Exception as e:
             # Session delivery has already been queued before cleanup starts;
             # an unexpected cleanup error must not interrupt logout.
             print(f"Session Cleanup ล้มเหลว: {e}")
             _append_agent_diagnostic("session-cleanup.log", f"failed error={type(e).__name__}")
+            return tuple(steps)
 
     def _send_fallback_session_logs(
         self,
@@ -2702,12 +2774,16 @@ class SmartLabAgent:
                 "session-cleanup.log", f"session_reporting_failed error={type(error).__name__}",
             )
 
+        failed = ()
         if cleanup_session:
-            self._cleanup_session()
+            cleanup = getattr(self, "session_cleanup", None)
+            failed = self._cleanup_session()
+            if failed and cleanup is not None:
+                self._remember_failed_cleanup(session_id, cleanup, failed)
         else:
             # Maintenance must not close apps, clear browser data, or remove files.
             self.session_cleanup = None
-        if isinstance(self.outbox, AgentOutbox):
+        if not failed and isinstance(self.outbox, AgentOutbox):
             try:
                 self.outbox.forget_session(session_id)
             except Exception as error:

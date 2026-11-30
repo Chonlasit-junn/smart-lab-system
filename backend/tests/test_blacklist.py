@@ -81,6 +81,34 @@ class BlacklistTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 422)
         self.assertIsNone(self.session.query(models.BlacklistedApp).filter_by(app_name="Bad website").first())
 
+    def test_legacy_window_rule_is_visible_but_inactive_and_can_be_converted(self):
+        legacy = models.BlacklistedApp(
+            app_name="Old title", match_type="window_title", match_value="Some window", enabled=True,
+        )
+        self.session.add(legacy)
+        self.session.commit()
+        self.assertNotIn(legacy.id, {row["id"] for row in get_policy_rules(self.session)})
+        row = next(row for row in blacklist.get_all(self.admin, self.session)["data"] if row["id"] == legacy.id)
+        self.assertFalse(row["enforceable"])
+        with self.assertRaises(HTTPException):
+            blacklist.update(legacy.id, blacklist.BlacklistUpdate(enabled=True), self.admin, self.session)
+        blacklist.update(
+            legacy.id, blacklist.BlacklistUpdate(match_type="process_name", match_value="Notepad.exe"),
+            self.admin, self.session,
+        )
+        self.assertIn(legacy.id, {row["id"] for row in get_policy_rules(self.session)})
+
+    def test_create_rejects_window_titles_and_invalid_executable_matches(self):
+        for match_type, match_value in (("window_title", "Some window"),
+                                        ("exe_path", "relative\\notepad.exe"),
+                                        ("process_name", ".exe")):
+            with self.subTest(match_type=match_type), self.assertRaises(HTTPException) as raised:
+                blacklist.create(
+                    blacklist.BlacklistCreate(app_name="New rule", match_type=match_type, match_value=match_value),
+                    self.admin, self.session,
+                )
+            self.assertEqual(raised.exception.status_code, 422)
+
     def test_invalid_website_update_does_not_change_existing_program(self):
         with self.assertRaises(HTTPException):
             blacklist.update(self.rule.id,

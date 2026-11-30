@@ -25,6 +25,7 @@ GRACEFUL_CLOSE_SECONDS = 10
 FORCE_CLOSE_WAIT_SECONDS = 3
 BROWSER_FILE_RETRY_SECONDS = 3
 DOWNLOAD_FILE_RETRY_SECONDS = 3
+CLEANUP_STEPS = ("process_close", "browser_data", "downloads")
 DOWNLOADS_GUID = "{374DE290-123F-4565-9164-39C4925E467B}"
 
 # These processes belong to the Windows shell or desktop infrastructure. They
@@ -140,6 +141,7 @@ class CleanupReport:
     removed_browser_items: int = 0
     removed_downloads: int = 0
     errors: list[str] = field(default_factory=list)
+    failed_steps: list[str] = field(default_factory=list)
 
 
 def _as_path(value: os.PathLike[str] | str) -> Path:
@@ -246,6 +248,7 @@ class SessionCleanupManager:
         download_roots: Optional[Iterable[os.PathLike[str] | str]] = None,
         download_snapshot: Optional[Iterable[os.PathLike[str] | str]] = None,
         download_snapshot_roots: Optional[Iterable[os.PathLike[str] | str]] = None,
+        download_cutoff_ns: Optional[int] = None,
         graceful_close_seconds: int = GRACEFUL_CLOSE_SECONDS,
     ) -> None:
         self.protected_pid = protected_pid or os.getpid()
@@ -290,6 +293,7 @@ class SessionCleanupManager:
         self.download_roots = [_as_path(path) for path in download_roots]
         self.graceful_close_seconds = max(0, int(graceful_close_seconds))
         self.download_snapshot_roots = {_as_path(path) for path in (download_snapshot_roots or ())}
+        self.download_cutoff_ns = download_cutoff_ns
         self.download_snapshot = (
             self._snapshot_downloads() if download_snapshot is None
             else {_as_path(path) for path in download_snapshot}
@@ -463,9 +467,7 @@ class SessionCleanupManager:
                 _record_error(report, "process_close")
 
     @staticmethod
-    def _profile_directories(root: Path) -> list[Path]:
-        if not root.is_dir():
-            return []
+    def _profile_directories(root: Path, report: CleanupReport) -> list[Path]:
         try:
             return [
                 child
@@ -474,7 +476,10 @@ class SessionCleanupManager:
                 and not _is_reparse_point(child.lstat())
                 and child.name.casefold() not in {"system profile", "guest profile"}
             ]
+        except (FileNotFoundError, NotADirectoryError):
+            return []
         except OSError:
+            _record_error(report, "browser_data")
             return []
 
     @staticmethod
@@ -595,16 +600,18 @@ class SessionCleanupManager:
         """Remove login/session/history/cache data while preserving setup files."""
         retry_until = time.monotonic() + BROWSER_FILE_RETRY_SECONDS
         for root in self.chromium_roots:
-            for profile in self._profile_directories(root):
+            for profile in self._profile_directories(root, report):
                 self._clear_chromium_profile(profile, report, retry_until)
 
         for root in self.firefox_roots:
-            for profile in self._profile_directories(root):
+            for profile in self._profile_directories(root, report):
                 self._clear_firefox_profile(profile, report)
 
     def clear_new_downloads(self, report: CleanupReport) -> None:
         """Delete only files that appeared after this Session started."""
         retry_until = time.monotonic() + DOWNLOAD_FILE_RETRY_SECONDS
+        if self.download_cutoff_ns is None:
+            self.download_cutoff_ns = time.time_ns()
         for root in self.download_roots:
             if not root.is_dir():
                 continue
@@ -621,19 +628,37 @@ class SessionCleanupManager:
             for path in current_files:
                 if path.resolve(strict=False) in self.download_snapshot:
                     continue
+                try:
+                    info = path.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    _record_error(report, "downloads")
+                    continue
+                # A later retry must not remove files created or changed after
+                # the original cleanup began.
+                if max(info.st_ctime_ns, info.st_mtime_ns) > self.download_cutoff_ns:
+                    continue
                 if self._remove_path(path, resolved_root, report, "downloads", retry_until):
                     report.removed_downloads += 1
 
-    def cleanup(self) -> CleanupReport:
+    def cleanup(self, steps=CLEANUP_STEPS) -> CleanupReport:
         """Run process, browser and session-download cleanup in safe order."""
         report = CleanupReport()
+        if self.download_cutoff_ns is None:
+            self.download_cutoff_ns = time.time_ns()
         for step, category in (
             (self.close_user_applications, "process_close"),
             (self.clear_browser_data, "browser_data"),
             (self.clear_new_downloads, "downloads"),
         ):
+            if category not in steps:
+                continue
+            previous_error_count = len(report.errors)
             try:
                 step(report)
             except (OSError, psutil.Error):
                 _record_error(report, category)
+            if len(report.errors) != previous_error_count:
+                report.failed_steps.append(category)
         return report

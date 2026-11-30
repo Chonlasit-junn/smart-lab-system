@@ -14,7 +14,6 @@ SUPPORTED_MATCH_TYPES = frozenset(
         "process_name",
         "process_name_or_title",
         "exe_path",
-        "window_title",
     }
 )
 
@@ -116,7 +115,7 @@ def normalize_policy_payload(raw_rules: Any) -> list[dict[str, Any]]:
     program_rules = [
         rule for rule in raw_rules
         if not isinstance(rule, dict)
-        or str(rule.get("match_type") or "").strip().casefold() != "website_domain"
+        or str(rule.get("match_type") or "").strip().casefold() not in {"website_domain", "window_title"}
     ]
     rules = normalize_rules(program_rules)
     if program_rules and not rules:
@@ -148,7 +147,7 @@ def find_process_match(
             continue
         match_type = rule["match_type"]
         match_value = rule["match_value"]
-        if match_type == "window_title" or match_type not in SUPPORTED_MATCH_TYPES:
+        if match_type not in SUPPORTED_MATCH_TYPES:
             continue
         if match_type == "exe_path" and normalized_exe_path != normalize_path(match_value):
             continue

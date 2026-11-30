@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 from typing import Optional
 import models
 from database import get_db
-from policy import DEFAULT_MATCH_TYPE, SUPPORTED_MATCH_TYPES, serialize_rule
+from policy import DEFAULT_MATCH_TYPE, ENFORCEABLE_MATCH_TYPES, SUPPORTED_MATCH_TYPES, serialize_rule, valid_match_value
 from routers.users import require_admin_user
 
 router = APIRouter(prefix="/admin/blacklist", tags=["Blacklist"])
@@ -14,7 +14,7 @@ router = APIRouter(prefix="/admin/blacklist", tags=["Blacklist"])
 class BlacklistCreate(BaseModel):
     app_name: str = Field(..., example="BitTorrent")
     description: Optional[str] = Field(None, example="ห้ามใช้โปรแกรมโหลดไฟล์ละเมิดลิขสิทธิ์")
-    match_type: str = Field(DEFAULT_MATCH_TYPE, example="process_name_or_title")
+    match_type: str = Field(DEFAULT_MATCH_TYPE, example="process_name")
     match_value: Optional[str] = Field(None, example="bittorrent")
     enabled: bool = True
 
@@ -28,16 +28,21 @@ class BlacklistUpdate(BaseModel):
 
 def _validate_match_type(value: str) -> str:
     normalized = (value or DEFAULT_MATCH_TYPE).strip().casefold()
-    if normalized not in SUPPORTED_MATCH_TYPES:
-        allowed = ", ".join(sorted(SUPPORTED_MATCH_TYPES))
+    if normalized == "window_title":
+        raise HTTPException(status_code=422, detail="Window-title rules are inactive. Choose an executable rule.")
+    if normalized not in ENFORCEABLE_MATCH_TYPES:
+        allowed = ", ".join(sorted(ENFORCEABLE_MATCH_TYPES))
         raise HTTPException(status_code=422, detail=f"Unsupported match_type. Use: {allowed}.")
     return normalized
 
 
-def _resolve_match_value(app_name: str, match_value: Optional[str]) -> str:
+def _resolve_match_value(app_name: str, match_value: Optional[str], match_type: str) -> str:
     resolved = (match_value or app_name).strip()
     if not resolved:
         raise HTTPException(status_code=422, detail="match_value cannot be empty.")
+    if not valid_match_value(match_type, resolved):
+        message = "Enter a full Windows path to an .exe file." if match_type == "exe_path" else "Enter a valid executable name."
+        raise HTTPException(status_code=422, detail=message)
     return resolved
 
 
@@ -72,7 +77,7 @@ def create(
         raise HTTPException(status_code=400, detail=f'"{app_name}" is already blacklisted.')
 
     match_type = _validate_match_type(payload.match_type)
-    match_value = _resolve_match_value(app_name, payload.match_value)
+    match_value = _resolve_match_value(app_name, payload.match_value, match_type)
     db.add(
         models.BlacklistedApp(
             app_name=app_name,
@@ -97,6 +102,7 @@ def update(
     if not app or app.match_type not in SUPPORTED_MATCH_TYPES:
         raise HTTPException(status_code=404, detail="App not found.")
 
+    app_name = app.app_name
     if payload.app_name is not None:
         app_name = payload.app_name.strip()
         if not app_name:
@@ -111,14 +117,16 @@ def update(
                 status_code=400,
                 detail=f'"{app_name}" is already blacklisted.',
             )
-        app.app_name = app_name
-
+    match_type = _validate_match_type(payload.match_type) if payload.match_type is not None else app.match_type
+    if match_type == "window_title" and (payload.enabled is True or payload.match_value is not None):
+        _validate_match_type(match_type)
+    if payload.match_value is not None or payload.match_type is not None or payload.enabled is True:
+        value = app.match_value if payload.match_value is None else payload.match_value
+        app.match_value = _resolve_match_value(app_name, value, match_type)
+    app.app_name = app_name
+    app.match_type = match_type
     if payload.description is not None:
         app.description = payload.description
-    if payload.match_type is not None:
-        app.match_type = _validate_match_type(payload.match_type)
-    if payload.match_value is not None:
-        app.match_value = _resolve_match_value(app.app_name, payload.match_value)
     if payload.enabled is not None:
         app.enabled = payload.enabled
     db.commit()

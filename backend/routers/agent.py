@@ -38,18 +38,27 @@ VALID_END_REASONS = {
 }
 
 
-def _booking_ends_at(booking) -> str:
-    local_end = datetime.combine(booking.booking_date, booking.end_time).replace(
+def _booking_deadline(booking) -> datetime:
+    return datetime.combine(booking.booking_date, booking.end_time).replace(
         tzinfo=LAB_TIMEZONE,
-    )
-    return local_end.astimezone(timezone.utc).isoformat(timespec="seconds")
+    ).astimezone(timezone.utc)
+
+
+def _finish_interrupted_booking(booking, ended_at: datetime) -> None:
+    if (
+        booking is not None
+        and booking.status in {"reserved", "attended"}
+        and _booking_deadline(booking) <= ended_at
+    ):
+        booking.status = "completed"
+        booking.checked_out_at = ended_at
 
 
 def _session_started_response(session_id: int, booking, recovered: bool = False) -> dict:
     response = {
         "session_id": session_id,
         "server_time": utc_now(),
-        "booking_ends_at": _booking_ends_at(booking),
+        "booking_ends_at": _booking_deadline(booking).isoformat(timespec="seconds"),
     }
     if recovered:
         response["recovered"] = True
@@ -115,22 +124,13 @@ def _cleanup_stale_sessions(db: Session) -> int:
             ),
         ),
     )
-    stale_sessions = stale_filter.all()
+    stale_sessions = stale_filter.populate_existing().with_for_update().all()
     for access_log in stale_sessions:
         access_log.session_status = "abandoned"
         access_log.end_reason = "stale_cleanup"
         access_log.exit_time = now_utc
 
-        booking = access_log.booking
-        if booking is None or booking.status not in {"reserved", "attended"}:
-            continue
-        booking_ends_at = datetime.combine(
-            booking.booking_date,
-            booking.end_time,
-        ).replace(tzinfo=LAB_TIMEZONE)
-        if booking_ends_at <= now_utc:
-            booking.status = "completed"
-            booking.checked_out_at = now_utc
+        _finish_interrupted_booking(access_log.booking, now_utc)
 
     return len(stale_sessions)
 
@@ -824,7 +824,7 @@ def heartbeat(
         "message": "Heartbeat accepted.",
         "session_id": session_id,
         "last_heartbeat_at": heartbeat_at,
-        "booking_ends_at": _booking_ends_at(booking),
+        "booking_ends_at": _booking_deadline(booking).isoformat(timespec="seconds"),
     }
 
 
@@ -878,7 +878,9 @@ def end_session(
 
     if was_active and changed:
         booking = access_log.booking
-        if booking:
+        if cleaned_reason == "stale_cleanup":
+            _finish_interrupted_booking(booking, access_log.exit_time)
+        elif booking:
             booking.checked_out_at = access_log.exit_time
             if booking.status in {"reserved", "attended"}:
                 booking.status = "completed"

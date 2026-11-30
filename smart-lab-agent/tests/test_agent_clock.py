@@ -32,6 +32,18 @@ class ServerClockTests(unittest.TestCase):
         self.assertFalse(clock.sync("not-a-timestamp"))
         self.assertFalse(clock.sync(None))
 
+    def test_delayed_heartbeat_callback_cannot_wind_back_time(self):
+        monotonic = [100.0]
+        anchor = datetime(2026, 11, 30, 2, 0, tzinfo=timezone.utc)
+        clock = ServerClock(monotonic_clock=lambda: monotonic[0])
+        self.assertTrue(clock.sync(anchor))
+        monotonic[0] = 154.0
+        self.assertTrue(clock.sync(anchor + timedelta(seconds=30), received_at=130.0))
+        self.assertEqual(clock.now_utc(), anchor + timedelta(seconds=54))
+        self.assertTrue(clock.sync(anchor + timedelta(seconds=25), received_at=125.0))
+        self.assertTrue(clock.sync(anchor + timedelta(seconds=49)))
+        self.assertEqual(clock.now_utc(), anchor + timedelta(seconds=54))
+
     def test_uses_local_utc_clock_until_backend_time_is_available(self):
         local_time = datetime(2026, 11, 11, 2, 0, tzinfo=timezone.utc)
         clock = ServerClock(wall_clock=lambda: local_time)

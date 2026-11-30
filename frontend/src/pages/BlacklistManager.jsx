@@ -48,7 +48,7 @@ import AdminNotificationBell from "../components/AdminNotificationBell";
 import AdminAccountMenu from "../components/AdminAccountMenu";
 import ExpandableHeaderSearch from "../components/ExpandableHeaderSearch";
 import ResponsiveDataTable from "../components/ResponsiveDataTable";
-import { blacklistFormError, serializeBlacklistForm } from "../utils/blacklistPolicy";
+import { blacklistFormError, isActiveBlacklistRule, serializeBlacklistForm } from "../utils/blacklistPolicy";
 import { verticalScrollAreaSx } from "../utils/scrollAreaStyles";
 
 const API_URL = import.meta.env.VITE_API_URL;
@@ -356,7 +356,7 @@ export default function BlacklistManager() {
                 }}
               >
                 <Typography variant="h6" fontWeight="600" color="#64748b">
-                  {loading || loadFailed ? "—" : blacklist.length} {t("admin.programsBlocked")}
+                  {loading || loadFailed ? "—" : blacklist.filter(isActiveBlacklistRule).length} {t("admin.programsBlocked")}
                 </Typography>
                 <Button
                   variant="contained"
@@ -508,7 +508,7 @@ export default function BlacklistManager() {
                                     {item.app_name || t("admin.unknownProgram")}
                                   </Typography>
                                   <Chip
-                                    label={t("admin.programRule")}
+                                    label={t(isActiveBlacklistRule(item) ? "admin.programRule" : "admin.inactiveBlacklistRule")}
                                     size="small"
                                     sx={{
                                       bgcolor: "#fef2f2",
@@ -644,7 +644,9 @@ export default function BlacklistManager() {
           >
             <MenuItem value="process_name">{t("admin.programRule")}</MenuItem>
             {["process_name_or_title", "exe_path", "window_title"].includes(formData.match_type) && (
-              <MenuItem value={formData.match_type}>{t("admin.legacyRule")}: {formData.match_type}</MenuItem>
+              <MenuItem value={formData.match_type} disabled={formData.match_type === "window_title"}>
+                {t(formData.match_type === "window_title" ? "admin.inactiveBlacklistRule" : "admin.legacyRule")}: {formData.match_type}
+              </MenuItem>
             )}
           </TextField>
           <TextField
@@ -672,7 +674,7 @@ export default function BlacklistManager() {
               setFormData({ ...formData, match_value: e.target.value });
               setFormError("");
             }}
-            helperText={t("admin.executableMatchHint")}
+            helperText={t(formData.match_type === "exe_path" ? "admin.invalidExecutablePath" : "admin.executableMatchHint")}
             placeholder={"StarRail.exe"}
           />
           <TextField
@@ -693,9 +695,9 @@ export default function BlacklistManager() {
             placeholder={t("admin.blockedProgramPlaceholder")}
             sx={{ "& .MuiOutlinedInput-root": { borderRadius: 3 } }}
           />
-          {formError && (
+          {(formError || formData.match_type === "window_title") && (
             <Typography variant="caption" color="error" fontWeight="500">
-              {formError}
+              {formError || t("admin.inactiveTitleRule")}
             </Typography>
           )}
         </DialogContent>

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -22,7 +23,7 @@ class ServerClock:
         self._server_anchor: Optional[datetime] = None
         self._monotonic_anchor: Optional[float] = None
 
-    def sync(self, server_time: object) -> bool:
+    def sync(self, server_time: object, received_at: Optional[float] = None) -> bool:
         """Update the UTC anchor from a timezone-aware Backend timestamp."""
 
         try:
@@ -35,11 +36,20 @@ class ServerClock:
             if parsed.tzinfo is None or parsed.utcoffset() is None:
                 return False
             server_anchor = parsed.astimezone(timezone.utc)
-            monotonic_anchor = self._monotonic_clock()
+            monotonic_now = self._monotonic_clock()
+            monotonic_anchor = monotonic_now if received_at is None else received_at
+            if not math.isfinite(monotonic_anchor) or monotonic_anchor > monotonic_now:
+                return False
         except (OverflowError, TypeError, ValueError):
             return False
 
         with self._lock:
+            if self._monotonic_anchor is not None:
+                elapsed = monotonic_anchor - self._monotonic_anchor
+                if elapsed < 0:
+                    return True  # A newer trusted sample is already in use.
+                # Response latency and late callbacks must not extend a booking.
+                server_anchor = max(server_anchor, self._server_anchor + timedelta(seconds=elapsed))
             self._server_anchor = server_anchor
             self._monotonic_anchor = monotonic_anchor
         return True

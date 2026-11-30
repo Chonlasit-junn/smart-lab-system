@@ -44,14 +44,12 @@ class AgentRecoveryTaskTests(unittest.TestCase):
     @patch.object(subprocess, "run")
     def test_existing_task_is_left_alone(self, run, _installed, _is_file):
         run.side_effect = [
-            subprocess.CompletedProcess([], 0),
             subprocess.CompletedProcess([], 0, stdout=b'<OtherTask />'),
             subprocess.CompletedProcess([], 0, stdout=b'"LAB\\User","S-1-5-21-123"\r\n'),
         ]
-        self.assertEqual(recovery.ensure_recovery_task(), "already_configured")
-        self.assertEqual(run.call_count, 3)
-        self.assertEqual(run.call_args_list[0].args[0][1:], ["--arm"])
-        self.assertEqual(run.call_args_list[1].args[0][1:], ["/Query", "/TN", recovery.TASK_NAME, "/XML"])
+        self.assertEqual(recovery.ensure_recovery_task(), "task_conflict")
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[0].args[0][1:], ["/Query", "/TN", recovery.TASK_NAME, "/XML"])
 
     @patch.object(Path, "is_file", return_value=True)
     @patch.object(recovery, "installed_recovery_executable", return_value=Path("SmartLabDevice.exe"))
@@ -85,9 +83,26 @@ class AgentRecoveryTaskTests(unittest.TestCase):
         legacy.find("Actions/Exec/Command", ns).text = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
         args = ElementTree.SubElement(legacy.find("Actions/Exec", ns), f"{{{recovery.TASK_NAMESPACE}}}Arguments")
         args.text = recovery._legacy_recovery_arguments(agent)
-        updated = ElementTree.fromstring(recovery._upgrade_task_xml(ElementTree.tostring(legacy), agent, helper, sid))
+        status, task_xml = recovery._inspect_existing_task(ElementTree.tostring(legacy), agent, helper, sid)
+        self.assertEqual(status, "updated")
+        updated = ElementTree.fromstring(task_xml)
         self.assertEqual(updated.findtext("Actions/Exec/Command", namespaces=ns), str(helper))
         self.assertIsNone(updated.find("Actions/Exec/Arguments", ns))
         self.assertEqual(ElementTree.tostring(updated.find("Triggers", ns)), ElementTree.tostring(legacy.find("Triggers", ns)))
         ElementTree.SubElement(legacy.find("Settings", ns), f"{{{recovery.TASK_NAMESPACE}}}Enabled").text = "false"
-        self.assertIsNone(recovery._upgrade_task_xml(ElementTree.tostring(legacy), agent, helper, sid))
+        self.assertEqual(
+            recovery._inspect_existing_task(ElementTree.tostring(legacy), agent, helper, sid),
+            ("task_disabled", None),
+        )
+
+    def test_only_enabled_matching_task_is_reported_as_configured(self):
+        agent = Path(r"C:\Lab\SmartLabDevice.exe")
+        helper = agent.with_name(recovery.RECOVERY_EXECUTABLE)
+        sid = "S-1-5-21-123"
+        task = recovery.recovery_task_xml(helper, sid)
+        self.assertEqual(recovery._inspect_existing_task(task, agent, helper, sid), ("already_configured", None))
+        self.assertEqual(
+            recovery._inspect_existing_task(task.replace("</Settings>", "<Enabled>false</Enabled></Settings>"),
+                                            agent, helper, sid),
+            ("task_disabled", None),
+        )

@@ -24,6 +24,7 @@ from database import Base  # noqa: E402
 from device_registry import hash_device_token  # noqa: E402
 from policy import sign_policy_snapshot  # noqa: E402
 from routers import agent, users  # noqa: E402
+from time_utils import as_lab_naive  # noqa: E402
 
 
 @compiles(JSONB, "sqlite")
@@ -518,6 +519,41 @@ class AgentTelemetryTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as raised:
             self.deliver(policy_token=None)
         self.assertEqual(raised.exception.status_code, 422)
+
+    def test_interrupted_booking_uses_same_deadline_for_both_recovery_paths(self):
+        local = as_lab_naive(self.received_at)
+        for timed_out in (False, True):
+            for expired in (False, True):
+                with self.subTest(timed_out=timed_out, expired=expired):
+                    booking = models.Booking(
+                        user_id=self.user.id, lab_id=self.lab.id, booking_date=local.date(),
+                        start_time=(local - timedelta(hours=1)).time(),
+                        end_time=(local + timedelta(minutes=-1 if expired else 30)).time(),
+                        status="attended",
+                    )
+                    self.db.add(booking)
+                    self.db.flush()
+                    self.session.booking_id = booking.id
+                    self.session.session_status = "active"
+                    self.session.exit_time = None
+                    self.session.last_heartbeat_at = self.received_at - timedelta(minutes=10)
+                    self.db.commit()
+
+                    with patch.object(agent, "utc_now", return_value=self.received_at), patch.object(
+                        agent, "apply_point_event",
+                    ) as points:
+                        if timed_out:
+                            self.assertEqual(agent._cleanup_stale_sessions(self.db), 1)
+                            self.db.commit()
+                        else:
+                            agent.end_session(
+                                self.session.id, "stale_cleanup",
+                                self.device.device_id, self.device_token, None, self.db,
+                            )
+                        points.assert_not_called()
+                    self.assertEqual(self.session.session_status, "abandoned")
+                    self.assertEqual(booking.status, "completed" if expired else "attended")
+                    self.assertEqual(booking.checked_out_at is not None, expired)
 
 
 if __name__ == "__main__":

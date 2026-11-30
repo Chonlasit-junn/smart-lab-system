@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import PureWindowsPath
 from typing import Any, Optional
 
 import models
@@ -22,6 +23,7 @@ SUPPORTED_MATCH_TYPES = frozenset(
         "window_title",
     }
 )
+ENFORCEABLE_MATCH_TYPES = SUPPORTED_MATCH_TYPES - {"window_title"}
 
 
 def normalize_compact(value: Any) -> str:
@@ -50,6 +52,13 @@ def normalize_path(value: Any) -> str:
     return str(value or "").strip().strip('"').replace("/", "\\").casefold().rstrip("\\")
 
 
+def valid_match_value(match_type: str, value: str) -> bool:
+    if match_type == "exe_path":
+        path = PureWindowsPath(normalize_path(value))
+        return path.is_absolute() and path.suffix == ".exe" and path.name != ".exe"
+    return match_type in ENFORCEABLE_MATCH_TYPES and bool(normalize_process_name(value))
+
+
 def serialize_rule(app: models.BlacklistedApp, include_created_at: bool = False) -> dict[str, Any]:
     """Serialize a DB row without returning an ORM object to the Agent."""
 
@@ -69,17 +78,19 @@ def serialize_rule(app: models.BlacklistedApp, include_created_at: bool = False)
     }
     if include_created_at:
         result["created_at"] = app.created_at
+        result["enforceable"] = valid_match_value(match_type, result["match_value"])
     return result
 
 
 def get_policy_rules(db: Session, enabled_only: bool = True) -> list[dict[str, Any]]:
     query = db.query(models.BlacklistedApp).filter(
-        models.BlacklistedApp.match_type.in_(SUPPORTED_MATCH_TYPES)
+        models.BlacklistedApp.match_type.in_(ENFORCEABLE_MATCH_TYPES)
     )
     if enabled_only:
         query = query.filter(models.BlacklistedApp.enabled.is_(True))
     apps = query.order_by(models.BlacklistedApp.id.asc()).all()
-    return [serialize_rule(app) for app in apps]
+    rules = [serialize_rule(app) for app in apps]
+    return [rule for rule in rules if valid_match_value(rule["match_type"], rule["match_value"])]
 
 
 def build_policy(rules: list[dict[str, Any]]) -> dict[str, Any]:
@@ -162,7 +173,7 @@ def find_matching_rule(
             continue
 
         # Legacy mixed rules now use executable identity only. Titles remain telemetry.
-        if match_type == "window_title" or match_type not in SUPPORTED_MATCH_TYPES:
+        if match_type not in ENFORCEABLE_MATCH_TYPES:
             continue
         if match_type == "exe_path" and normalized_exe_path != normalize_path(match_value):
             continue

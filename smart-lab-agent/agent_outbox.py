@@ -106,8 +106,12 @@ class AgentOutbox:
     def remember_session(
         self, session_id: int, device_id: str,
         download_snapshot: list[str], download_roots: list[str],
+        *, cleanup_retry: Optional[dict[str, Any]] = None,
     ) -> None:
-        snapshot = json.dumps({"files": download_snapshot, "roots": download_roots}, ensure_ascii=False)
+        snapshot_data = {"files": download_snapshot, "roots": download_roots}
+        if cleanup_retry is not None:
+            snapshot_data["cleanup_retry"] = cleanup_retry
+        snapshot = json.dumps(snapshot_data, ensure_ascii=False)
         with self._lock, self._connect() as connection:
             connection.execute(
                 "INSERT OR REPLACE INTO session_recovery VALUES (1, ?, ?, ?)",
@@ -132,6 +136,16 @@ class AgentOutbox:
     def forget_session(self, session_id: int) -> None:
         with self._lock, self._connect() as connection:
             connection.execute("DELETE FROM session_recovery WHERE session_id = ?", (session_id,))
+
+    def cleanup_retry(self, session_id: int) -> Optional[dict[str, Any]]:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT download_snapshot FROM session_recovery WHERE session_id = ?", (session_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        snapshot = json.loads(row["download_snapshot"])
+        return snapshot.get("cleanup_retry") if isinstance(snapshot, dict) else None
 
     def enqueue(
         self,
@@ -173,7 +187,7 @@ class AgentOutbox:
                 SELECT id, event_id, kind, session_id, payload, attempts, last_error
                 FROM outbox
                 WHERE next_attempt_at <= ?
-                ORDER BY id
+                ORDER BY CASE WHEN kind = 'end_session' THEN 0 ELSE 1 END, id
                 LIMIT ?
                 """,
                 (now, safe_limit),
@@ -187,6 +201,11 @@ class AgentOutbox:
                 (session_id,),
             ).fetchone()
         return row is not None
+
+    def has_pending_end_for_device(self, device_id: str) -> bool:
+        with self._lock, self._connect() as connection:
+            rows = connection.execute("SELECT payload FROM outbox WHERE kind = 'end_session'").fetchall()
+        return any(json.loads(row["payload"]).get("device_id") == device_id for row in rows)
 
     def pending_count(self) -> int:
         with self._lock, self._connect() as connection:

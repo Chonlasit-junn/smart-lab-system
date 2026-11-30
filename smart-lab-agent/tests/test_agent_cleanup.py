@@ -1,6 +1,8 @@
+import os
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -67,9 +69,51 @@ class SessionCleanupProcessTests(unittest.TestCase):
         browser_cleanup.assert_called_once_with(report)
         downloads_cleanup.assert_called_once_with(report)
         self.assertEqual(report.errors, ["process_close"])
+        self.assertEqual(report.failed_steps, ["process_close"])
 
 
 class SessionCleanupFileTests(unittest.TestCase):
+    def test_download_retry_keeps_files_created_after_the_saved_cutoff(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            downloads = root / "Downloads"
+            downloads.mkdir()
+            existing = downloads / "session-file.txt"
+            existing.touch()
+            cutoff = time.time_ns()
+            later = downloads / "added-later.txt"
+            later.touch()
+            os.utime(later, ns=(cutoff + 10**9, cutoff + 10**9))
+            manager = SessionCleanupManager(
+                user_home=root, chromium_roots=[], firefox_roots=[], download_roots=[downloads],
+                download_snapshot=[], download_snapshot_roots=[downloads],
+                download_cutoff_ns=cutoff,
+            )
+            report = manager.cleanup(["downloads"])
+            self.assertFalse(existing.exists())
+            self.assertTrue(later.exists())
+            self.assertFalse(report.errors)
+
+    def test_cleanup_steps_survive_a_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "outbox.db")
+            retry = {"steps": ["downloads"], "download_cutoff_ns": 123}
+            AgentOutbox(path).remember_session(7, "test", ["old.txt"], ["downloads"], cleanup_retry=retry)
+            outbox = AgentOutbox(path)
+            self.assertEqual(outbox.interrupted_session("test"), (7, ["old.txt"], ["downloads"]))
+            self.assertEqual(outbox.cleanup_retry(7), retry)
+
+    def test_pending_session_end_is_prioritized_and_scoped_to_the_device(self):
+        with tempfile.TemporaryDirectory() as directory:
+            outbox = AgentOutbox(str(Path(directory) / "outbox.db"))
+            outbox.enqueue("usage", {"session_id": 7}, session_id=7)
+            end_id = outbox.enqueue("end_session", {"session_id": 7, "device_id": "A"}, session_id=7)
+            self.assertEqual(outbox.pending(limit=1)[0]["event_id"], end_id)
+            self.assertTrue(outbox.has_pending_end_for_device("A"))
+            self.assertFalse(outbox.has_pending_end_for_device("B"))
+            outbox.mark_sent(end_id)
+            self.assertFalse(outbox.has_pending_end_for_device("A"))
+
     def test_redirected_downloads_uses_windows_folder_and_preserves_existing_files(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
