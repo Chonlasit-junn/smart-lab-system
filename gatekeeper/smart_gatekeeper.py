@@ -7,6 +7,14 @@ from dataclasses import dataclass
 from logging import Formatter, INFO
 from logging.handlers import RotatingFileHandler
 import winsound
+
+# PyInstaller's windowed launcher leaves these streams unset. CustomTkinter
+# writes a warning on import when it falls back to drawing without its font.
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
 import cv2
 import customtkinter as ctk
 from PIL import Image

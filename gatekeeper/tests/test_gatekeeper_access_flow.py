@@ -1,8 +1,10 @@
 import sys
+import subprocess
 import threading
 import queue
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -15,6 +17,20 @@ if sys.platform == "win32":
 
 @unittest.skipUnless(sys.platform == "win32", "Gatekeeper uses Windows camera/UI APIs")
 class GatekeeperAccessFlowTests(unittest.TestCase):
+    def test_windowed_startup_supports_libraries_that_write_to_missing_console_streams(self):
+        code = """
+import sys
+sys.stdout = sys.stderr = None
+import smart_gatekeeper
+assert sys.stdout.writable()
+assert sys.stderr.writable()
+"""
+        subprocess.run(
+            [sys.executable, "-B", "-c", code],
+            cwd=Path(__file__).resolve().parents[1],
+            check=True, capture_output=True, timeout=30,
+        )
+
     def test_startup_selects_saved_camera_before_starting_hardware(self):
         instance = SimpleNamespace(
             _scanner_started=False, geometry=Mock(), _setup_ui=Mock(), _init_hardware=Mock(),
