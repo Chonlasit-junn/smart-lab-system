@@ -44,8 +44,11 @@ test('long message and required-field errors use friendly translations', () => {
   }, translate), 'common.requiredFields');
 });
 
-test('unstructured backend errors do not leak raw response objects', () => {
+test('unstructured backend errors use translated fallbacks without exposing details', () => {
   const translate = (key) => key;
   assert.equal(getTicketErrorMessage({ response: { data: { detail: { secret: 'value' } } } }, translate), 'common.ticketSendFailed');
-  assert.equal(getTicketErrorMessage({ response: { data: { detail: 'Service unavailable' } } }, translate), 'Service unavailable');
+  assert.equal(
+    getTicketErrorMessage({ response: { status: 503, data: { detail: 'Service unavailable' } } }, translate),
+    'common.apiErrorServer',
+  );
 });

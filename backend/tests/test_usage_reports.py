@@ -266,6 +266,10 @@ class UsageReportTests(unittest.TestCase):
             semaphore.release.assert_not_called()
 
     def test_duplicate_contact_rows_do_not_multiply_activity_and_search_is_bounded(self):
+        # Simulate legacy duplicate rows in this test's in-memory SQLite schema.
+        connection = self.db.connection()
+        connection.exec_driver_sql("DROP INDEX idx_students_user_id")
+        connection.exec_driver_sql("DROP INDEX idx_user_passport_user_id")
         self.db.add_all([
             models.Student(user_id=self.user.id, student_id="99123456"),
             models.UserPassport(user_id=self.user.id, phone="0999999999"),
@@ -284,6 +288,13 @@ class UsageReportTests(unittest.TestCase):
     def test_warning_count_and_database_null_device_remain_explicit(self):
         self.session.lab_device_id = None
         self.session.exit_time = self.start - timedelta(minutes=1)
+        # Exercise reporting on a legacy row that predates the time-order check.
+        connection = self.db.connection()
+        connection.exec_driver_sql("PRAGMA ignore_check_constraints = ON")
+        try:
+            self.db.flush()
+        finally:
+            connection.exec_driver_sql("PRAGMA ignore_check_constraints = OFF")
         self.db.commit()
         book = self.workbook(user_id=self.user.id)
         self.assertEqual(book["Summary"]["B13"].value, 0)

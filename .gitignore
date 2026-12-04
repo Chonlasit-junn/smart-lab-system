@@ -8,9 +8,8 @@ dist/
 frontend/dist-*/
 smart-lab-agent/build_*/
 smart-lab-agent/dist_*/
-gatekeeper/build_msi/*/pyinstaller-work/
-gatekeeper/build_msi/*/payload/
-gatekeeper/build_msi/*/spec/
+/gatekeeper/build_msi/
+/gatekeeper/dist_msi/
 build/
 .npm/
 
@@ -41,7 +40,11 @@ gatekeeper/embeddings_cache.pkl
 .env.*
 !.env.example
 !.env.*.example
-*.db        # ละเว้นไฟล์ Database
+
+# --- Local database files ---
+*.db
+*.sqlite
+*.sqlite3
 
 # --- OS Files ---
 .DS_Store

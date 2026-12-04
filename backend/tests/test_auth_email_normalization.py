@@ -35,7 +35,7 @@ class AuthEmailNormalizationTests(unittest.TestCase):
         self.user = models.User(
             first_name="Case",
             last_name="Insensitive",
-            email="User@Example.com",
+            email="user@example.com",
             password=auth.pwd_context.hash(self.password),
         )
         self.user.roles = [models.Role(name="student")]

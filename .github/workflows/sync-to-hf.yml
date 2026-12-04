@@ -6,13 +6,27 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-backend-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
   sync:
+    needs: checks
+    if: github.ref == 'refs/heads/main' && github.repository == 'Chonlasit-junn/smart-lab-system'
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout GitHub repository
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Sync backend to Hugging Face Space
         uses: huggingface/hub-sync@v0.3.0

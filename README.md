@@ -25,11 +25,11 @@
 
 ## การเตรียมระบบ
 
-ต้องมี Python 3.11, Node.js/npm และ Database URL ของ Supabase โดยห้าม commit ค่า secret ลง Git
+ต้องมี Python 3.11, Node.js 22.12 ขึ้นไปพร้อม npm และ Database URL ของ PostgreSQL โดยห้าม commit ค่า secret ลง Git
 
 ### 1. ตั้งค่า Backend
 
-สร้างไฟล์ `backend/.env` จากค่าของระบบจริง เช่น:
+คัดลอก [backend/.env.example](backend/.env.example) เป็น `backend/.env` แล้วกรอกค่าของระบบ ตัวอย่างค่าที่ต้องตั้งมีดังนี้
 
 ```env
 SQLALCHEMY_DATABASE_URL=postgresql://<user>:<password>@<host>:5432/postgres
@@ -111,7 +111,7 @@ Migration ชุดนี้เพิ่มตาราง violation, device ide
 
 ### 3. รัน Frontend
 
-สร้าง `frontend/.env.local`:
+คัดลอก [frontend/.env.example](frontend/.env.example) เป็น `frontend/.env.local` แล้วตั้ง URL ของ Backend ที่ต้องการเชื่อมต่อ
 
 ```env
 VITE_API_URL=http://127.0.0.1:8000
@@ -121,7 +121,7 @@ VITE_API_URL=http://127.0.0.1:8000
 
 ```powershell
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
@@ -304,13 +304,13 @@ process_name, exe_path, window_title, detection_source
 
 ```powershell
 cd backend
-.\venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
 
 cd ..\frontend
 npm test
 ```
 
-ชุดทดสอบ Backend ใช้ SQLite ชั่วคราวและไม่เชื่อมต่อหรือแก้ไข Supabase ส่วน Frontend ใช้ Node built-in test runner จึงไม่เพิ่ม dependency ใหม่
+GitHub Actions รัน lint, เทสต์ และ build ของ Frontend พร้อมเทสต์ Backend, Agent และ Gatekeeper ชุดทดสอบ Backend ใช้ SQLite และ PostgreSQL ที่สร้างชั่วคราวบน runner สำหรับ integration test ส่วนชุดทดสอบ Agent และ Gatekeeper รันบน Windows
 
 ## Query ตรวจผลใน Supabase
 
@@ -391,7 +391,7 @@ npm run lint
 npm run build
 ```
 
-การ Push Git ไม่ได้แปลว่า Hugging Face จะ deploy ใหม่เสมอไป ต้องตรวจ Deployment ของ Space และเรียก `/openapi.json` หลัง deploy เพื่อยืนยันว่า Backend ใช้ source code ล่าสุด
+หลัง push เข้า `main` งาน Sync Backend ไป Hugging Face จะเริ่มเมื่อ CI ทั้งสี่ส่วนผ่าน ตรวจสถานะใน GitHub Actions แล้วเรียก `/openapi.json` หลัง deploy เพื่อยืนยันว่า Space ใช้ Backend ล่าสุด
 
 ## โครงสร้างสำคัญ
 
@@ -439,10 +439,13 @@ gatekeeper/
   Silent-Face-Anti-Spoofing/ # Vendored anti-spoofing code และ model files
   runtime/                  # Runtime data (ไม่ commit)
   known_faces/              # Face data ในเครื่อง (ไม่ commit)
-  build_msi/<build-id>/     # ไฟล์ระหว่าง build; payload/cache ไม่ commit
+  build_msi/<build-id>/     # ไฟล์ระหว่าง build (ไม่ commit)
+  dist_msi/<build-id>/      # ตัวติดตั้งที่ build ในเครื่อง (ไม่ commit)
 
 # Local-only environments / generated data
 backend/venv/  gatekeeper/venv/  smart-lab-agent/venv/
 ```
 
-โฟลเดอร์ `runtime/`, `known_faces/`, `venv/`, `node_modules/`, `dist/`, `build/`, `build_msi/` และ `dist_msi/` เป็นข้อมูลเฉพาะเครื่องหรือผลลัพธ์ที่สร้างใหม่ได้ ไฟล์ MSI และ EXE เก็บไว้ในเครื่องและไม่ commit ขึ้น Git ดู [คู่มือโครงสร้างโปรเจค](docs/PROJECT_STRUCTURE.md) ก่อนย้ายไฟล์ build เพราะ installer บางรุ่นอ้างอิง path เดิม ไม่ควรย้าย runtime data หรือ environment ระหว่างส่วนของระบบ เพราะแต่ละแอปคาดหวัง path ของตัวเอง
+โฟลเดอร์ `runtime/`, `known_faces/`, `venv/`, `node_modules/`, `dist/`, `build/`, `build_msi/` และ `dist_msi/` เป็นข้อมูลเฉพาะเครื่องหรือผลลัพธ์ที่สร้างใหม่ได้ ไฟล์ MSI และ EXE อยู่ใน `.gitignore` ดู [คู่มือโครงสร้างโปรเจค](docs/PROJECT_STRUCTURE.md) ก่อนย้ายไฟล์ build เพราะ installer บางรุ่นอ้างอิง path เดิม
+
+ดาวน์โหลดตัวติดตั้ง MSI ได้จาก [GitHub Releases](https://github.com/Chonlasit-junn/smart-lab-system/releases) ดูรายละเอียดการเปลี่ยนแปลงใน [CHANGELOG](CHANGELOG.md) และขอบเขตสิทธิ์ของโค้ดใน [LICENSE](LICENSE)
