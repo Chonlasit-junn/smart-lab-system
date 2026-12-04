@@ -85,15 +85,16 @@ class SessionCleanupFileTests(unittest.TestCase):
             later = downloads / "added-later.txt"
             later.touch()
             os.utime(later, ns=(cutoff + 10**9, cutoff + 10**9))
+            # Persisted snapshot roots are resolved, even when TEMP is an alias.
             manager = SessionCleanupManager(
                 user_home=root, chromium_roots=[], firefox_roots=[], download_roots=[downloads],
-                download_snapshot=[], download_snapshot_roots=[downloads],
+                download_snapshot=[], download_snapshot_roots=[downloads.resolve()],
                 download_cutoff_ns=cutoff,
             )
             report = manager.cleanup(["downloads"])
+            self.assertFalse(report.errors, report.errors)
             self.assertFalse(existing.exists())
             self.assertTrue(later.exists())
-            self.assertFalse(report.errors)
 
     def test_cleanup_steps_survive_a_restart(self):
         with tempfile.TemporaryDirectory() as directory:
