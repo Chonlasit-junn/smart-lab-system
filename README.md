@@ -82,7 +82,7 @@ Invoke-RestMethod http://127.0.0.1:8000/
 
 ### 2. อัปเดตโครงสร้าง Supabase
 
-รันใน Supabase SQL Editor ตามลำดับ:
+สำหรับฐานข้อมูลว่าง ให้เริ่ม Backend ตามข้อ 1 หนึ่งครั้งเพื่อสร้างตารางพื้นฐาน แล้วรัน SQL migrations ใน Supabase SQL Editor ตามลำดับ สำหรับฐานข้อมูลเดิม ให้รันเฉพาะรายการที่ยังไม่ได้ใช้
 
 1. `backend/migrations/001_usage_violations.sql`
 2. `backend/migrations/002_session_device_identity.sql`
@@ -104,10 +104,22 @@ Invoke-RestMethod http://127.0.0.1:8000/
 18. `backend/migrations/018_ticket_replies.sql`
 19. `backend/migrations/019_ticket_reply_status.sql`
 20. `backend/migrations/020_schema_integrity_alignment.sql`
+21. `backend/migrations/021_agent_maintenance_control.sql`
 
 ก่อน Migration 020 ให้รัน `scripts/audit_database_readonly.py` เพื่อตรวจจำนวนแถวที่ยังขัดกับ constraints; Migration นี้จะหยุดก่อนแก้ schema หากพบข้อมูลที่ต้องจัดการ และจะไม่ลบหรือแก้ข้อมูลเดิมให้อัตโนมัติ
 
-Migration ชุดนี้เพิ่มตาราง violation, device identity, session lifecycle, ระบบแต้มและ policy, OTP, Gatekeeper scan history และ ticket replies พร้อมปรับคีย์และ constraints ให้ตรงกับ Backend การใช้ `Base.metadata.create_all()` ไม่สามารถปรับ schema ของตารางเดิมได้ จึงต้องรัน SQL migration แยก
+Migration ชุดนี้เพิ่มตาราง violation, device identity, session lifecycle, ระบบแต้มและ policy, OTP, Gatekeeper scan history และ ticket replies พร้อมปรับคีย์และ constraints ให้ตรงกับ Backend ส่วน Migration 021 เพิ่มสถานะและเวลาพัก Agent ชั่วคราวใน `lab_devices` การใช้ `Base.metadata.create_all()` ไม่สามารถปรับ schema ของตารางเดิมได้ จึงต้องรัน SQL migrations แยก
+
+### 2.1 รัน Seed เพื่อสร้างข้อมูลเริ่มต้น
+
+หลังรัน SQL migrations ครบแล้ว ให้ตรวจว่า `SQLALCHEMY_DATABASE_URL` ใน `backend/.env` ชี้ไปยังฐานข้อมูลที่ต้องการตั้งค่า หากยังไม่มีบัญชี `admin@smartlab.com` ให้ตั้ง `SEED_ADMIN_PASSWORD` ตามนโยบายรหัสผ่านของระบบ แล้วรันจากโฟลเดอร์หลักของโปรเจคใน PowerShell
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe seed.py
+```
+
+เมื่อแสดง `Seed complete.` จะมี Role, ห้อง Lab, รายการโปรแกรมต้องห้าม และบัญชี Admin เริ่มต้นครบตามที่ Seed กำหนด บัญชี Admin ที่มีอยู่แล้วจะใช้รหัสผ่านเดิม หากอีเมลนี้มีบัญชีอยู่แต่ยังไม่มีสิทธิ์ Admin สคริปต์จะหยุดเพื่อให้ผู้ดูแลตรวจสอบบัญชี
 
 ### 3. รัน Frontend
 
@@ -290,9 +302,7 @@ process_name, exe_path, window_title, detection_source
 
 เมื่อคะแนนเหลือไม่เกินค่า `warning_threshold` (ค่าเริ่มต้น 20) ระบบจะแสดงคำเตือนให้ผู้ใช้ทราบ หากคะแนนเป็น 0 ผู้ใช้จะกด `ติดต่อ Admin เพื่อขอเพิ่มคะแนน` ได้หนึ่งคำขอที่ยังรอผลต่อครั้ง โดยจำนวนแต้มอิงจาก `point_request_amount` คำขอจะแสดงในหน้า `/admin/points` เพื่อให้ Admin อนุมัติหรือไม่อนุมัติ หากอนุมัติ ระบบจะบันทึกประวัติใน `point_logs` ด้วยเหตุผล `admin_grant` บัญชีที่คะแนนเป็น 0 จะไม่รับ Daily +1 อัตโนมัติ เพื่อไม่ให้ข้ามขั้นตอนคำขอกู้คะแนน
 
-ในหน้า `/admin/points` มีปุ่ม `ลด 10 แต้ม (ทดสอบ)` และ `Reset เป็น 100 (ทดสอบ)` ต่อผู้ใช้สำหรับจำลอง flow คะแนนต่ำ/เป็นศูนย์ ปุ่มใช้ได้เฉพาะ Admin การ Reset จะทำได้ต่อเมื่อผู้ใช้มี point event จากการทดสอบล่าสุด, เพิ่มคะแนนกลับเป็น 100 เป็น log ใหม่ด้วยเหตุผล `admin_test_reset` และล้างเฉพาะ Ban ที่ถูกสร้างจากการหักคะแนนทดสอบ โดยไม่ลบประวัติเดิม หากมีคำขอเพิ่มคะแนนที่ยัง pending ต้องจัดการคำขอนั้นก่อน
-
-ฟังก์ชัน Test point และ endpoint ที่เกี่ยวข้องควรนำออกหรือปิดก่อนใช้งาน Production เพราะเปลี่ยนข้อมูลคะแนนจริงในฐานข้อมูล
+API ทดสอบคะแนนเปิดเฉพาะโหมด Development และต้องใช้บัญชี Admin
 
 เปิดหน้า `/admin/points/policy` จากเมนู `Point Criteria` เพื่อปรับคะแนน Daily bonus, จบ Session, No-show, โปรแกรมต้องห้าม, ยกเลิกช้า, จำนวนแต้มที่คืนเมื่ออนุมัติคำขอ, เกณฑ์แจ้งเตือน และจำนวนวัน Ban แต่ละระดับ ค่าใหม่ถูกใช้กับเหตุการณ์และการตรวจสอบ Ban ครั้งถัดไป โดยไม่แก้ไขประวัติคะแนนเดิม ระบบจะบันทึกผู้แก้ไขและเวลาไว้ใน `point_policies` การจองห้องไม่มีเกณฑ์คะแนนขั้นต่ำแล้ว ผู้ใช้จะจองไม่ได้เฉพาะกรณีมี Ban ที่ยังไม่หมดอายุ
 

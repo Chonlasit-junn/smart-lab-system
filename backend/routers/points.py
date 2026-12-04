@@ -15,6 +15,7 @@ from profile_storage import get_profile_image_url
 from time_utils import LAB_TIMEZONE, UTC, as_lab_naive, as_utc, utc_now
 
 router = APIRouter(tags=["Point System"])
+test_router = APIRouter(tags=["Point System"])
 
 MAX_POINTS = 100
 POINT_WARNING_THRESHOLD = 20
@@ -36,7 +37,7 @@ POINT_RULES = {
     "late_cancel": -3,      # ยกเลิกก่อนเวลา < 1 ชม.
     "complete_session": +2,  # จบ session ปกติ
     "admin_grant": +10,      # Admin อนุมัติคำขอเพิ่มคะแนน
-    "admin_test_deduction": -10,  # ปุ่มทดสอบของ Admin เท่านั้น
+    "admin_test_deduction": -10,  # หักคะแนนสำหรับการทดสอบของ Admin
     "admin_test_reset": 0,   # เปลี่ยนแบบ dynamic กลับไปที่ 100 สำหรับการทดสอบ
 }
 
@@ -1344,7 +1345,7 @@ def _clear_test_bans(user_id: int, db: Session) -> int:
     return len(test_bans)
 
 
-@router.post("/admin/points/test-deduct/{user_id}")
+@test_router.post("/admin/points/test-deduct/{user_id}")
 def test_deduct_user_points(
     user_id: int,
     current_user: models.User = Depends(get_current_user),
@@ -1375,7 +1376,7 @@ def test_deduct_user_points(
     }
 
 
-@router.post("/admin/points/test-reset/{user_id}")
+@test_router.post("/admin/points/test-reset/{user_id}")
 def reset_test_user_points(
     user_id: int,
     current_user: models.User = Depends(get_current_user),

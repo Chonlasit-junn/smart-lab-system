@@ -2,15 +2,19 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from runpy import run_path
+from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BACKEND_DIR))
 os.environ["SQLALCHEMY_DATABASE_URL"] = "sqlite:///:memory:"
 
 import security_config as config
 from cors_middleware import OriginCheckedCORSMiddleware
+from database import Base
 import utils
 from routers import users
 
@@ -53,6 +57,29 @@ class SecurityConfigTests(unittest.TestCase):
                     self.assertEqual(response.headers["access-control-allow-origin"], origin)
                 else:
                     self.assertNotIn("access-control-allow-origin", response.headers)
+
+    def test_point_test_routes_are_only_registered_in_development(self):
+        for environment, space_id, enabled in (
+            ("development", "", True),
+            ("production", "", False),
+            ("development", "owner/test", False),
+        ):
+            with self.subTest(environment=environment, space_id=space_id):
+                settings = {
+                    "SMART_LAB_ENV": environment,
+                    "SPACE_ID": space_id,
+                    "CORS_ALLOWED_ORIGINS": "https://web.example.com",
+                }
+                with patch.dict(os.environ, settings), patch.object(Base.metadata, "create_all"):
+                    app = run_path(str(BACKEND_DIR / "main.py"))["app"]
+
+                with TestClient(app) as client:
+                    paths = client.get("/openapi.json").json()["paths"]
+                    self.assertIn("/admin/points", paths)
+                    for action in ("test-deduct", "test-reset"):
+                        path = f"/admin/points/{action}"
+                        self.assertEqual(f"{path}/{{user_id}}" in paths, enabled)
+                        self.assertEqual(client.post(f"{path}/1").status_code, 401 if enabled else 404)
 
 
 if __name__ == "__main__":

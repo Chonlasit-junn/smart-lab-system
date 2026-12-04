@@ -33,6 +33,7 @@ if not is_production(os.environ):
     # Local avatars are public only in development. Production uses signed
     # profile-image routes or short-lived URLs from private Supabase storage.
     app.mount("/uploads", StaticFiles(directory=str(UPLOAD_ROOT)), name="uploads")
+    app.include_router(points.test_router)
 
 app.include_router(auth.router)
 app.include_router(password_reset.router)
