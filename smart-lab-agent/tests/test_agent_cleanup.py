@@ -2,7 +2,6 @@ import os
 import sqlite3
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -80,7 +79,9 @@ class SessionCleanupFileTests(unittest.TestCase):
             downloads.mkdir()
             existing = downloads / "session-file.txt"
             existing.touch()
-            cutoff = time.time_ns()
+            # NTFS timestamps and the system clock can have different precision.
+            existing_times = existing.stat()
+            cutoff = max(existing_times.st_ctime_ns, existing_times.st_mtime_ns)
             later = downloads / "added-later.txt"
             later.touch()
             os.utime(later, ns=(cutoff + 10**9, cutoff + 10**9))

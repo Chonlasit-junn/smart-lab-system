@@ -62,7 +62,7 @@ class PasswordResetPostgresTests(unittest.TestCase):
         cls.raw.dispose()
 
     def setUp(self):
-        self.email = uuid4().hex + "@example.test"
+        self.email = uuid4().hex + "@example.com"
         self.db = self.sessions()
         self.addCleanup(self.db.close)
         user = models.User(email=self.email, first_name="Test", last_name="Recovery", password="old-synthetic-hash")
